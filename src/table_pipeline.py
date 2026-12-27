@@ -35,7 +35,7 @@ from .tile_codec import SANMA_MODEL_CIDS
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BACKS_WEIGHTS = PROJECT_ROOT / "models/tile_backs/best.pt"   # tile backs -> hand lines
 DEFAULT_ENGINE = PROJECT_ROOT / "models/full_table/best_640x1120.engine"
-INFO_EVERY_S = 0.25                                       # on-screen info read interval (~5 ms per read)
+SCENE_SURE = 0.8                                          # a less certain scene reading keeps the last scene
 DEFAULT_SCENE = PROJECT_ROOT / "models/scene/best.pt"    # scene classifier; optional
 RAW_DIR = PROJECT_ROOT / "dataset/full_table/images_raw"
 COLOR_DIR = PROJECT_ROOT / "dataset/full_table/images_color"   # same numbering, original colors (aka / UI text)
@@ -74,7 +74,7 @@ class TablePipeline:
         self.detector = load_detector(engine_path, conf=conf)
         self.engine_name = Path(engine_path).parent.name
         self.capture = ScreenCapture()
-        self.info_reader, self._info_t = None, 0.0
+        self.info_reader = None
         try:                                    # on-screen game info (round, honba, deposits, scores, winds)
             from .table_info import TableInfoReader
             self.info_reader = TableInfoReader()
@@ -189,10 +189,9 @@ class TablePipeline:
     LOCATE_EVERY_S = 2.0
 
     def _watch_hands(self, frame, now: float, scene) -> bool:
-        """Opponents' tsumogiri / tedashi (src/hand_motion): every new opponent discard is watched (its
-        settled hand is the next turn's reference); the ones the tracker could not settle get an answer
-        ~0.2 s after the event, corrected ~2.5 s later if the settled hand says otherwise (action + event
-        text). Called under the lock."""
+        """Opponents' tsumogiri / tedashi (src/hand_motion): the discards that no rule settles (after a
+        chi / pon always tedashi, after riichi always tsumogiri, see the tracker) are answered from the hand
+        line, as a rule on the frame that shows the discard (action + event text). Called under the lock."""
         tr = self.tracker
         if scene in (None, "play"):
             if self.hand_locator is not None and now - self._locate_t >= self.LOCATE_EVERY_S:
@@ -202,22 +201,19 @@ class TablePipeline:
                 except Exception as e:
                     print("hand locator failed:", e)
                     self.hand_locator = None
-            self.hand_watch.push(now, frame)
+            self.hand_watch.push(frame, tr._wall)
         for a in tr.history[max(0, self._seen_actions - 3):]:
             if id(a) in self._seen_tail:
                 continue
-            if a.get("type") == "new_kyoku":
-                self.hand_watch.new_kyoku()
-            elif a.get("type") == "call" and a.get("seat", 0) != 0:
-                self.hand_watch.called(a["seat"])
-            if a.get("type") == "discard" and a["seat"] != 0:
-                ev = next((e for e in reversed(tr.event_log)
-                           if e.kind == "discard" and e.seat == a["seat"] and e.t == a["t"]), None)
-                self.hand_watch.ask(a["seat"], a["t"], (a, ev), answer=a.get("tsumogiri") is None and not a.get("missed"))
+            if a.get("type") in ("discard", "call", "new_kyoku"):
+                ev = None if a["type"] != "discard" else next(
+                    (e for e in reversed(tr.event_log)
+                     if e.kind == "discard" and e.seat == a["seat"] and e.t == a["t"]), None)
+                self.hand_watch.action(a["type"], a.get("seat"), (a, ev), answer=a.get("tsumogiri") is None and not a.get("missed"))
         self._seen_actions = len(tr.history)
         self._seen_tail = {id(a) for a in tr.history[-4:]}
         changed = False
-        for (a, ev), value in self.hand_watch.ready(now):
+        for (a, ev), value in self.hand_watch.ready():
             a["tsumogiri"] = value
             if ev is not None:
                 tag = "（摸切）" if value else "（手切）" if value is False else "（摸切／手切不明）"
@@ -261,7 +257,7 @@ class TablePipeline:
     # ── detection loop ───────────────────────────────────────────────────────
     def _detect_loop(self):
         fid, t_prev, fps = 0, time.perf_counter(), 0.0
-        rect, rect_t = None, -1e9
+        rect, rect_t, scene = None, -1e9, None
         replay_idx, replay_img = -1, None
         while not self._stop.is_set():
             if self._paused.is_set():
@@ -296,7 +292,10 @@ class TablePipeline:
                 # scene first: on win / draw / score / lobby screens the tracker ignores the tiles anyway,
                 # so the detector is skipped there (and no low-confidence frame is saved from them)
                 ts = time.perf_counter()
-                scene = self.scene_clf.predict(frame)[0] if self.scene_clf else None
+                if self.scene_clf is not None:
+                    seen, sure = self.scene_clf.predict(frame)
+                    if sure >= SCENE_SURE or scene is None:
+                        scene = seen
                 scene_ms = (time.perf_counter() - ts) * 1000
                 if scene in (None, "play"):
                     dets = self.detector.detect(frame)
@@ -306,11 +305,11 @@ class TablePipeline:
                     dets, snap = [], TableSnapshot()
                 t2 = time.perf_counter()
                 info = None
-                if self.info_reader is not None and scene in (None, "play") and t0 - self._info_t >= INFO_EVERY_S:
-                    self._info_t = t0                   # ~5 ms on CPU, so read a few times a second only
-                    info = self.info_reader.update(frame)
-                with self._lock:
+                if self.info_reader is not None and scene in (None, "play"):
+                    info = self.info_reader.update(frame)     # every frame: its wall count is what the tracker
+                with self._lock:                              # checks the tiles of the same frame against
                     now = time.time()
+                    self.tracker.observe_info(self.info_reader.reading if info is not None else None)
                     changed = self.tracker.update(snap, now, scene=scene)
                     changed |= self._watch_hands(frame, now, scene)
                     changed |= self._apply_info(info)

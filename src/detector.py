@@ -4,9 +4,10 @@ Pick the full-table detector this machine can run:
 
     TensorRT engine (src/fast_detector.py, ~5 ms) when tensorrt is installed and the .engine file exists
     (engines are machine-specific: build one with training/full_table/export.py), else
-    the portable Ultralytics / PyTorch weights (best.pt, CUDA or CPU).
+    ONNX Runtime on the CPU (best.onnx, ~30 ms; what the packaged app ships), else
+    the Ultralytics / PyTorch weights (best.pt) of a developer checkout.
 
-Both expose detect(frame_bgr) -> [(model_cid, conf, (x1, y1, x2, y2))] and set_allowed_classes(cids).
+All expose detect(frame_bgr) -> [(model_cid, conf, (x1, y1, x2, y2))] and set_allowed_classes(cids).
 """
 from __future__ import annotations
 
@@ -45,5 +46,7 @@ def load_detector(path, conf: float = 0.28):
             from .fast_detector import FastDetector
             return FastDetector(str(path), conf=conf)
         path = path.with_name("best.pt")
-        print(f"TensorRT engine not available, using {path.name} (PyTorch)")
+    if path.with_suffix(".onnx").exists():
+        from .infer import OnnxYolo
+        return OnnxYolo(path.with_suffix(".onnx"), conf, 0.35)
     return TorchDetector(path, conf=conf)

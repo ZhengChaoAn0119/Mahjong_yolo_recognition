@@ -30,6 +30,7 @@ from .table_tracker import TableState
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 S42_DIR = PROJECT_ROOT / "third_party" / "Mortal-S42"
+MORTAL_ONNX = S42_DIR / "weights" / "mortal.onnx"
 WIND = "ESWN"
 # Mortal v4 action space (46): 0-33 discard by kind, 34-36 discard red 5m/5p/5s, 37 riichi,
 # 38-40 chi (low / mid / high), 41 pon, 42 kan, 43 agari, 44 ryukyoku, 45 pass
@@ -239,8 +240,43 @@ def _drop_impossible(body: List[dict], tehai: List[str], dora) -> None:
 _ENGINE = None
 
 
+class OnnxEngine:
+    """The engine object libriichi calls back into (see Mortal's engine.py), on ONNX Runtime."""
+    engine_type = "mortal"
+    is_oracle = False
+    version = 4
+    enable_quick_eval = False
+    enable_rule_based_agari_guard = True
+    name = "S42.8k"
+
+    def __init__(self, path):
+        from .infer import session
+        self.s = session(path, 4)
+
+    def react_batch(self, obs, masks, invisible_obs):
+        import numpy as np
+        masks = np.stack(masks)
+        q = self.s.run(None, {"obs": np.stack(obs).astype(np.float32), "mask": masks})[0]
+        return q.argmax(-1).tolist(), q.tolist(), masks.tolist(), [True] * len(q)
+
+
+def _die_with_parent():
+    """The app was closed or killed: do not stay behind (a pool worker would wait for work forever)."""
+    import multiprocessing
+    import os
+    import threading
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        threading.Thread(target=lambda: (parent.join(), os._exit(0)), daemon=True).start()
+
+
 def _worker_init(device: str):
     global _ENGINE
+    _die_with_parent()
+    if MORTAL_ONNX.exists():
+        sys.path.insert(0, str(S42_DIR / "runtime" / "mortal"))   # libriichi
+        _ENGINE = OnnxEngine(MORTAL_ONNX)
+        return
     sys.path.insert(0, str(S42_DIR))
     from inference import load_engine                       # third_party/Mortal-S42/inference.py
     try:

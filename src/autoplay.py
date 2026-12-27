@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import json
+import sys
 import threading
 import time
 from collections import Counter
@@ -14,6 +15,7 @@ import cv2
 import numpy as np
 
 from .hand_tile import find_hand_tile
+from .table_parser import AKA_INK, FIVES, MODEL_TO_TILE, Tile, red_ink
 from .table_tracker import PHASE_TABLE, tile_label
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,17 +30,20 @@ BTN_MIN = 0.7
 ROOM_BOX = (95, 150, 0, 220)
 # 之間 on ranked tables >= 0.96, lobby / other screens <= 0.44
 RANKED_MIN = 0.8
+# 友人場 in friend rooms >= 0.73, ranked rooms <= 0.56 (596 frames of 10 recordings)
+FRIEND_MIN = 0.65
+RANKED_REFUSED = "自動打牌：段位場不可使用，已關閉（只限友人房對電腦）"
+# {"room_guard": false} switches the room guard off. The developer's own file: ignored by git, never packaged
+DEV_FILE = ROOT / "dev_settings.json"
 
-# a decision must hold this long before it is clicked (animations)
-ACT_DELAY_S = 0.5
+# When to click is decided by what the frame shows (see ready_to_act), never by how long it has been shown.
+# The times below are only limits after which a step counts as failed.
 VERIFY_S = 3.0                         # a click must change the table within this time
 # a call / win button (or the tile to cut, mid-animation) may show up
 BUTTON_WAIT_S = 2.5
 # this late; only then is it a bundle
 # my turn this long with nothing to click -> bundle
 STUCK_S = 8.0
-# between the clicks of one plan (riichi button, then the tile)
-STEP_GAP_S = 0.45
 MOVE_TOL = 6                           # px: a cursor move this large is the user's
 # the user's cursor must be still this long before a click
 USER_IDLE_S = 0.4
@@ -70,6 +75,7 @@ def templates() -> dict:
     if _TEMPLATES is None:
         _TEMPLATES = {p.stem[4:]: _read(p) for p in ASSETS.glob("btn_*.png")}
         _TEMPLATES["__ranked__"] = _read(ASSETS / "room_ranked.png")
+        _TEMPLATES["__friend__"] = _read(ASSETS / "room_friend.png")
     return _TEMPLATES
 
 
@@ -104,10 +110,40 @@ def unknown_slot(buttons: dict) -> Optional[Tuple[float, float]]:
     return None
 
 
-def ranked_room(frame: np.ndarray) -> bool:
+def _room_score(frame: np.ndarray, name: str) -> float:
     y1, y2, x1, x2 = ROOM_BOX
-    t = templates()["__ranked__"]
-    return float(cv2.matchTemplate(frame[y1:y2, x1:x2], t, cv2.TM_CCOEFF_NORMED).max()) >= RANKED_MIN
+    return float(cv2.matchTemplate(frame[y1:y2, x1:x2], templates()[name], cv2.TM_CCOEFF_NORMED).max())
+
+
+def room_guard(path: Optional[Path] = None) -> bool:
+    """Is auto-play limited to friend rooms? Yes, unless the developer's file says false in so many words. The
+    packaged app does not look for the file, so its users cannot switch the guard off."""
+    if getattr(sys, "frozen", False):
+        return True
+    try:
+        return json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get("room_guard") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def ranked_room(frame: np.ndarray) -> bool:
+    return _room_score(frame, "__ranked__") >= RANKED_MIN
+
+
+def friend_room(frame: np.ndarray) -> bool:
+    """The room label reads 友人場. With the room guard on, auto-play clicks only on frames that show it: a ranked room, a tournament
+    or a covered label all fail the same way (no click). It cannot tell CPU opponents from people."""
+    return not ranked_room(frame) and _room_score(frame, "__friend__") >= FRIEND_MIN
+
+
+def ready_to_act(r) -> bool:
+    """Does this very frame show the table the decision was made for? During an animation the hand on screen
+    is not the confirmed one (a tile is flying, sliding in or covered), so nothing is clicked."""
+    if r.snap is None or r.state is None:
+        return False
+    def tiles(x):
+        return sorted(t.tid for t in list(x.hand) + ([x.drawn] if x.drawn is not None else []))
+    return tiles(r.snap) == tiles(r.state)
 
 
 def at_table(r) -> bool:
@@ -125,6 +161,31 @@ class Plan:
     # a pass / win whose button never shows (within BUTTON_WAIT_S):
     optional: bool = False
     # nothing to click, no bundle
+    # my tiles (kinds, sorted) of the chi / pon to make, for the game's 請選擇要吃的牌 panel
+    choose: tuple = ()
+
+
+CHOICE_BAND = (400, 505)                 # the panel's tiles: above my hand (it starts at 540), below my pond
+
+
+def call_choices(r) -> List[Tuple[tuple, int, float, float]]:
+    """The groups on the panel the game opens when a call can be made in several ways:
+    [(kinds sorted, red fives, x, y)], left to right. Empty when no panel is open."""
+    lo, hi = CHOICE_BAND
+    ts = sorted((Tile(int(MODEL_TO_TILE[c]), float(s), tuple(map(float, b))) for c, s, b in r.dets
+                 if c < len(MODEL_TO_TILE) and b[1] >= lo and b[3] <= hi and b[3] - b[1] > 60), key=lambda t: t.cx)
+    groups: List[list] = []
+    for t in ts:
+        if groups and t.cx - groups[-1][-1].cx < 1.15 * t.w:       # tiles of one group touch
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    if len(groups) < 2 or min(map(len, groups)) < 2:               # one way only is no panel
+        return []
+    # each tile by itself: the one red five may be offered in several groups
+    red = {id(t) for t in ts if t.tid in FIVES and red_ink(r.frame, t.xyxy) >= AKA_INK[t.tid]}
+    return [(tuple(sorted(t.tid for t in g)), sum(id(t) in red for t in g), sum(t.cx for t in g) / len(g),
+             sum(t.cy for t in g) / len(g)) for g in groups]
 
 
 def decision_key(st, adv, n_actions: int) -> Optional[tuple]:
@@ -145,6 +206,8 @@ def plan(r, advisor: str = "Mortal") -> Tuple[Optional[Plan], str]:
     st = r.state
     if st is None or r.phase != PHASE_TABLE or (r.scene and r.scene != "play"):
         return None, "not_playing"
+    if getattr(r, "sanma", False):                       # no model plays three-player mahjong
+        return None, "sanma"
     adv = r.advice.get(advisor)
     if adv is None:
         return None, "no_advice"
@@ -158,9 +221,12 @@ def plan(r, advisor: str = "Mortal") -> Tuple[Optional[Plan], str]:
         if not opts:
             return None, "no_options"
         text = opts[0][0]
+        mine = list(opts[0][1])
+        if text in ("吃", "碰"):
+            mine.remove(adv.call["tile"])
         # a pass, or a win the game's 自動和了 takes by itself, needs no button
         p = Plan(key, "call", f"{text} {tile_label(adv.call['tile'])}", [("button", CALL_BUTTON.get(text, text))],
-                 optional=text in ("跳過", "榮和"))
+                 optional=text in ("跳過", "榮和"), choose=tuple(sorted(mine)) if text in ("吃", "碰") else ())
         return p, ""
     sg = adv.suggestions[0] if adv.suggestions else None
     for prefix, btn in TURN_BUTTON.items():
@@ -211,6 +277,11 @@ class WinMouse:
             time.sleep(0.1)
         return self.foreground() == hwnd
 
+    def covered(self, x: int, y: int, hwnd: int) -> bool:
+        """Another window (this app's own, say) lies over the point: a click would not reach the game."""
+        top = self.u.WindowFromPoint(ctypes.wintypes.POINT(int(x), int(y)))
+        return int(self.u.GetAncestor(top, 2) or 0) != int(self.u.GetAncestor(hwnd, 2) or 0)     # GA_ROOT
+
     def move(self, x: int, y: int):
         self.u.SetCursorPos(int(x), int(y))
 
@@ -235,12 +306,16 @@ class WinMouse:
 class AutoPlayer(threading.Thread):
     """Polls pipe.latest() and clicks Mortal's answer. on_status(text) reports state changes to the UI."""
 
-    def __init__(self, pipe, on_status: Callable[[str], None] = print, mouse=None, out_dir: Path = OUT_DIR):
+    def __init__(self, pipe, on_status: Callable[[str], None] = print, mouse=None, out_dir: Path = OUT_DIR,
+                 debug: bool = True, guard: Optional[bool] = None):
         super().__init__(daemon=True, name="AutoPlayer")
         self.pipe, self._ui_status = pipe, on_status
         self.mouse = mouse or WinMouse()
         self.enabled = False
-        # the room was checked on a table since F6
+        # room guard: on = friend rooms only; off = any table. No UI switch on purpose, see room_guard()
+        self.guard = room_guard() if guard is None else guard
+        self.debug = debug                               # keep screenshots / logs of what went wrong (developer)
+        # a friend room was seen since F6 (only for the status text: every click checks its own frame)
         self._room_ok = False
         self.status = "自動打牌：關（F6）"
         self._stop = threading.Event()
@@ -257,6 +332,7 @@ class AutoPlayer(threading.Thread):
         self._user_until = 0.0
         # (plan key, since) held back for the user
         self._held: Optional[Tuple[tuple, float]] = None
+        self._covered = False                            # a window lay over the point to click
         self._takeover = False
         self._turn_since: Optional[Tuple[tuple, float]] = None
         self._buttons_since: Optional[Tuple[int, float]] = None
@@ -266,6 +342,9 @@ class AutoPlayer(threading.Thread):
     def on_status(self, text: str):
         """Every status change also goes to runs/autoplay/events.log (why it paused / stopped is otherwise only
         a toast: live 20261218_225923 stopped 2 s after a click and nothing told why)."""
+        if not self.debug:
+            self._ui_status(text)
+            return
         try:
             self._out_root.mkdir(parents=True, exist_ok=True)
             with open(self._out_root / "events.log", "a", encoding="utf-8") as f:
@@ -281,16 +360,21 @@ class AutoPlayer(threading.Thread):
             return
         r = self.pipe.latest()
         # off the table: the room is checked on reaching one
-        self._room_ok = at_table(r)
-        if self._room_ok and ranked_room(r.frame):
-            self.on_status("自動打牌：段位場不可使用，已關閉（只限友人房對電腦）")
+        self._room_ok = at_table(r) and (not self.guard or friend_room(r.frame))
+        if self.guard and at_table(r) and ranked_room(r.frame):
+            self.on_status(RANKED_REFUSED)
             return
-        if self.out is None:
+        if self.debug and self.out is None:
             self.out = self._out_root / time.strftime("%Y%m%d_%H%M%S")
             self.out.mkdir(parents=True, exist_ok=True)
         self._seen = None
+        if not self.guard:
+            self.on_status("段位場防護已關閉（dev_settings.json），段位場也會自動打牌")
         self._set(True, "自動打牌：開（F6 關閉；移動滑鼠時暫緩點擊）" if self._room_ok
                   else "自動打牌：開，等待進入牌桌（F6 關閉）")
+        hwnd = getattr(self.pipe.capture, "_hwnd", None)
+        if hwnd and self.pipe.game_rect:                 # right after the user's own click it is allowed
+            self.mouse.focus(hwnd)
 
     def _set(self, on: bool, text: str):
         self.enabled = on
@@ -328,12 +412,16 @@ class AutoPlayer(threading.Thread):
         r = self.pipe.latest()
         if r.frame is None:                              # no capture yet: find_buttons needs a frame
             return
-        if not self._room_ok:                            # turned on off the table: wait for one, check its room
-            if not at_table(r):
-                return
-            if ranked_room(r.frame):
-                self._set(False, "自動打牌：段位場不可使用，已關閉（只限友人房對電腦）")
-                return
+        if not at_table(r):
+            return
+        # every frame, not once per F6: the next table may be another room
+        if self.guard and ranked_room(r.frame):
+            self._room_ok = False
+            self._set(False, RANKED_REFUSED)
+            return
+        if self.guard and not friend_room(r.frame):      # not shown to be a friend room: hands off
+            return
+        if not self._room_ok:
             self._room_ok = True
             self.on_status("自動打牌：偵測到牌桌，開始執行")
         now = time.time()
@@ -352,10 +440,12 @@ class AutoPlayer(threading.Thread):
             self._unanswered(r, now)
             return
         self._buttons_since = None
+        if p.choose and self._choose(p, r):
+            return
         if p.key in self._done:
             return
         first = self._first.setdefault(p.key, now)
-        if now - first < ACT_DELAY_S:
+        if not ready_to_act(r):
             return
         buttons = find_buttons(r.frame)
         # None: go; "": wait quietly; else wait, then bundle
@@ -373,15 +463,18 @@ class AutoPlayer(threading.Thread):
                     buttons) if p.steps[0][0] == "button" else None
                 if slot is not None:                     # a button is shown that no template names
                     name = p.steps[0][1]
-                    self._bundle(f"unknown_button_{name}", r, p, buttons, extra={
-                                 "button_x": round(slot[0])})
+                    if ("unknown", p.key) not in self._bundled:
+                        self._bundled.add(("unknown", p.key))
+                        self._bundle(f"unknown_button_{name}", r, p, buttons, extra={
+                                     "button_x": round(slot[0])})
                     if name == "自摸" and len(p.steps) == 1:
                         # 自摸 + 跳過 only: the other slot is the win
                         self._execute(p, r, at=slot)
                         return
-                elif missing:
+                elif missing and ("missing", p.key) not in self._bundled:
+                    self._bundled.add(("missing", p.key))
                     self._bundle(missing, r, p, buttons)
-                self._done.add(p.key)
+                # not given up: it is still clicked if it shows up before the table moves on
             return
         self._execute(p, r)
 
@@ -411,13 +504,23 @@ class AutoPlayer(threading.Thread):
         if self._buttons_since is None or self._buttons_since[0] != n:
             self._buttons_since = (n, now)
             return
-        if now - self._buttons_since[1] < BUTTON_WAIT_S or ("btn", n) in self._bundled:
+        name = next((b for b in ("和", "自摸") if b in buttons), "跳過")
+        # after riichi a win is always taken: nothing to wait for. Otherwise Mortal may still answer (it can decline)
+        sure = name != "跳過" and r.state.riichi[0]
+        if (not sure and now - self._buttons_since[1] < BUTTON_WAIT_S) or self._tries[("btn", n)] >= 2:
             return
-        self._bundled.add(("btn", n))
-        self._bundle("buttons_unanswered", r, None, buttons)
-        name = next((n for n in ("和", "自摸") if n in buttons), "跳過")
+        if ("btn", n) not in self._bundled:
+            self._bundled.add(("btn", n))
+            self._bundle("buttons_unanswered", r, None, buttons)
         x, y, _ = buttons[name]
         if self._click(x, y):
+            self._tries[("btn", n)] += 1
+            t0 = time.time()                             # the cursor stays until the game took it, see _execute
+            while time.time() - t0 < VERIFY_S and not self._stop.is_set():
+                cur = self.pipe.latest()
+                if cur.frame is not None and not find_buttons(cur.frame):
+                    break
+                time.sleep(0.03)
             self._park()
             self.stats[("win" if name != "跳過" else "pass") +
                        ":unanswered"] += 1
@@ -437,13 +540,21 @@ class AutoPlayer(threading.Thread):
         hwnd = getattr(self.pipe.capture, "_hwnd", None)
         if not self.pipe.game_rect or not hwnd:
             return False
-        if not self.mouse.focus(hwnd):
-            self._set(False, "自動打牌：遊戲視窗不在最前面，已暫停（F6 繼續）")
-            return False
+        # Windows may refuse to bring the game forward (the user just clicked the app's own window, another process).
+        # No matter: covered() below makes sure the click lands on the game, and the click itself activates it.
+        self.mouse.focus(hwnd)
         self._watch_user()
         if self.user_busy() and not self._takeover:
             return False
         sx, sy = self._screen(x, y)
+        if self.mouse.covered(sx, sy, hwnd):
+            if not self._covered:
+                self._covered = True
+                self.on_status("自動打牌：有視窗擋住要點的位置，移開後繼續")
+            return False
+        if self._covered:
+            self._covered = False
+            self.on_status("自動打牌：繼續")
         self.mouse.click(sx, sy)
         self._seen = (sx, sy)
         return True
@@ -454,11 +565,38 @@ class AutoPlayer(threading.Thread):
             self.mouse.move(px, py)
             self._seen = (px, py)
 
+    def _after_button(self, name: str):
+        """The first frame on which the button just clicked is gone: the game took it, the next step may follow.
+        A step that never goes through ends in the caller's own checks (after VERIFY_S)."""
+        t0 = time.time()
+        while True:
+            cur = self.pipe.latest()
+            if cur.frame is not None and self._button(find_buttons(cur.frame), name) is None and ready_to_act(cur):
+                return cur
+            if time.time() - t0 >= VERIFY_S or self._stop.is_set():
+                return cur
+            time.sleep(0.02)
+
+    def _choose(self, p: Plan, r) -> bool:
+        """The panel 請選擇要吃的牌 is open: click the tiles Mortal calls with (the red five where both would do,
+        as Mortal counts on). The cursor stays there until the panel is gone. False when no panel is open."""
+        ways = call_choices(r)
+        if not ways:
+            return False
+        hit = max((w for w in ways if w[0] == p.choose), key=lambda w: w[1], default=None)
+        if hit is None or not self._click(hit[2], hit[3]):
+            return True
+        t0 = time.time()
+        while call_choices(self.pipe.latest()) and time.time() - t0 < VERIFY_S and not self._stop.is_set():
+            time.sleep(0.03)
+        self._park()
+        return True
+
     def _execute(self, p: Plan, r, at: Optional[Tuple[float, float]] = None):
         self._tries[p.key] += 1
         clicked = []
         for i, step in enumerate(p.steps):
-            cur = self.pipe.latest() if i else r
+            cur = self._after_button(p.steps[i - 1][1]) if i else r
             if step[0] == "button":
                 b = at if (i == 0 and at is not None) else self._button(
                     find_buttons(cur.frame), step[1])
@@ -479,18 +617,26 @@ class AutoPlayer(threading.Thread):
             if not self._click(x, y):
                 return
             clicked.append((step, round(x), round(y)))
-            time.sleep(STEP_GAP_S)
-        self._park()
+        # A button takes the click where the cursor is when the game handles the release: moved away at once, the click
+        # is lost (live 2026-12-27: every 跳過, both tries). So the cursor stays until the buttons are gone.
+        on_button = p.steps[-1][0] == "button"
+        if not on_button:
+            self._park()
+        moved_on = False
         t0 = time.time()
         while time.time() - t0 < VERIFY_S and not self._stop.is_set():
             cur = self.pipe.latest()
-            if effect_seen(p, cur, find_buttons(cur.frame) if cur.frame is not None else {}):
-                self._done.add(p.key)
-                self.stats[f"{p.kind}:{p.text.split()[0]}"] += 1
-                self.log.append({"t": time.time(), "plan": p.text,
-                                "clicks": clicked, "try": self._tries[p.key]})
-                return
-            time.sleep(0.1)
+            moved_on = effect_seen(p, cur, find_buttons(cur.frame) if cur.frame is not None else {})
+            if moved_on:
+                break
+            time.sleep(0.03)
+        if on_button:
+            self._park()
+        if moved_on:
+            self._done.add(p.key)
+            self.stats[f"{p.kind}:{p.text.split()[0]}"] += 1
+            self.log.append({"t": time.time(), "plan": p.text, "clicks": clicked, "try": self._tries[p.key]})
+            return
         if self._tries[p.key] >= 2:                      # retried once already
             self._bundle("no_effect", self.pipe.latest(), p,
                          find_buttons(self.pipe.latest().frame), clicked)

@@ -30,11 +30,17 @@ WINDOW_TITLES = ["mahjong soul", "雀魂", "majsoul"]
 WINDOW_TITLE_EXCLUDE = [
     "visual studio code", " - code", "code.exe",
     "windows powershell", "powershell.exe", "windows terminal",
-    "cmd.exe", "claude code",
+    "cmd.exe", "claude code", "- claude", "— claude",
     "全桌辨識",           # table_app.py's own window (title must never match the game)
     "file explorer", "檔案總管",   # a project folder called majsoul... open in File Explorer
     "majsoul_yolo",
 ]
+
+
+def pick_window(found: list) -> tuple:
+    """The game among (hwnd, x, y, w, h) whose titles match: its window is locked to the game's proportions, a
+    browser page or editor that only mentions the game is not. Then the largest."""
+    return max(found, key=lambda f: (abs(f[3] / f[4] / (TARGET_W / TARGET_H) - 1) < 0.02, f[3] * f[4]))
 
 
 class ScreenCapture:
@@ -105,10 +111,7 @@ class ScreenCapture:
 
             win32gui.EnumWindows(_enum, None)
             if found:
-                # Prefer the largest window (game browser >> companion panel).
-                # This prevents always-on-top companion windows whose titles also
-                # contain "majsoul" from being chosen over the actual game.
-                hwnd, x, y, w, h = max(found, key=lambda item: item[3] * item[4])
+                hwnd, x, y, w, h = pick_window(found)
                 self._hwnd = hwnd
                 return (x, y, w, h)
         except Exception:

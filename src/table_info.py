@@ -13,7 +13,8 @@ Stage 1 (2026-11-29):
       round = 東|南|西|北 + 1-4 + 局,  余 = number,  scores end in 00,
       sum(scores) + 1000 x deposits == 100000 (4P) / 105000 (3P),
       seat winds follow turn order (3P: E-S-W over the occupied seats)
-    and must repeat on STABLE_READS consecutive reads; otherwise the last good value is kept.
+    a read that breaks one of them is dropped and the last good value is kept. The checks tie all fields to
+    each other, so one read that passes them all is taken at once.
 """
 from __future__ import annotations
 
@@ -24,14 +25,14 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
-import torch
-import torch.nn as nn
+
+from .infer import load_net
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "models" / "reader"
 CHARS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'x', '余', '北', '南', '局', '東', '西']
 WINDS = ['東', '南', '西', '北', '空']
-STABLE_READS = 3
+STABLE_READS = 1
 
 FIELDS = {                     # name: (x1, y1, x2, y2, rotation to upright) on the canonical 1128x634 frame
     "round":   (528, 226, 590, 247, 0),
@@ -106,30 +107,6 @@ def _segment(c, field=None):
     return out
 
 
-def _conv(i, o):
-    return nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU(), nn.MaxPool2d(2))
-
-
-class _GlyphNet(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.f = nn.Sequential(_conv(1, 16), _conv(16, 32), _conv(32, 64), nn.Flatten(), nn.Dropout(0.3),
-                               nn.Linear(64 * 3 * 2, len(CHARS)))
-
-    def forward(self, x):
-        return self.f(x)
-
-
-class _WindNet(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.f = nn.Sequential(_conv(1, 16), _conv(16, 32), _conv(32, 32), nn.Flatten(), nn.Dropout(0.3),
-                               nn.Linear(32 * 9, 5))
-
-    def forward(self, x):
-        return self.f(x)
-
-
 @dataclass
 class TableInfo:
     round_wind: Optional[int] = None      # 0 東 1 南 2 西 3 北
@@ -162,8 +139,10 @@ def parse_reads(r: dict):
         out['round'] = ('東南西北'.index(m[1]), int(m[2]))
     else:
         errs.append('round')
-    m = re.fullmatch(r'余(\d{1,3})', r.get('left', ''))
-    if m:
+    # the thin 余 is often lost by the segmentation while the digits are fine (20261218_231437: 93% of the
+    # frames, and with it every score / dealer reading), so the digits alone will do
+    m = re.fullmatch(r'余?(\d{1,2})', r.get('left', ''))
+    if m and int(m[1]) <= 70:
         out['left'] = int(m[1])
     else:
         errs.append('left')
@@ -217,19 +196,17 @@ def _winds_ok(w, empty):
 
 
 class TableInfoReader:
-    def __init__(self, device: str = "cpu"):
-        self.device = device
-        self.glyph = _GlyphNet()
-        self.glyph.load_state_dict(torch.load(MODELS / "glyph_net.pt", map_location="cpu"))
-        self.wind = _WindNet()
-        self.wind.load_state_dict(torch.load(MODELS / "wind_net.pt", map_location="cpu"))
-        self.glyph.eval().to(device)
-        self.wind.eval().to(device)
+    def __init__(self):
+        def torch_net(pt):
+            from .torch_nets import load_reader
+            return load_reader(pt, len(CHARS) if "glyph" in Path(pt).name else 0)
+        self.glyph = load_net(MODELS / "glyph_net.pt", torch_net)
+        self.wind = load_net(MODELS / "wind_net.pt", torch_net)
         self.info = TableInfo()
         self._pending, self._count = None, 0
         self.last_errors: List[str] = []
+        self.reading: dict = {}               # what the last frame alone showed (rule-checked fields only)
 
-    @torch.inference_mode()
     def read_raw(self, frame: np.ndarray, boxes: Optional[dict] = None) -> dict:
         """boxes: optional {field name: (x1, y1, x2, y2)} replacing the fixed FIELDS positions."""
         boxes = boxes or {}
@@ -241,19 +218,19 @@ class TableInfoReader:
                 owner.append(n)
         r = {n: "" for n in names}
         if glyphs:
-            x = torch.tensor(np.stack(glyphs) / 255.0, dtype=torch.float32)[:, None].to(self.device)
-            for n, k in zip(owner, self.glyph(x).argmax(1).tolist()):
+            x = (np.stack(glyphs) / 255.0).astype(np.float32)[:, None]
+            for n, k in zip(owner, self.glyph(x)[0].argmax(1).tolist()):
                 r[n] += CHARS[k]
         w = [cv2.resize(cv2.cvtColor(_crop(frame, f"wind{i}", 1, box=boxes.get(f"wind{i}")), cv2.COLOR_BGR2GRAY), (24, 24),
                         interpolation=cv2.INTER_AREA) for i in range(4)]
-        x = torch.tensor(np.stack(w) / 255.0, dtype=torch.float32)[:, None].to(self.device)
-        r["winds"] = self.wind(x).argmax(1).tolist()
+        x = (np.stack(w) / 255.0).astype(np.float32)[:, None]
+        r["winds"] = self.wind(x)[0].argmax(1).tolist()
         return r
 
     def update(self, frame: np.ndarray) -> TableInfo:
-        """Read one frame; the info changes only after STABLE_READS identical valid reads."""
+        """Read one frame; the info changes only on a read that passes every rule check."""
         vals, errs = parse_reads(self.read_raw(frame))
-        self.last_errors = errs
+        self.last_errors, self.reading = errs, vals
         if errs:
             self._pending, self._count = None, 0
             return self.info

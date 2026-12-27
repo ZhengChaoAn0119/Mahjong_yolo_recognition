@@ -118,14 +118,12 @@ class DiscardNetAdvisor:
         self.status = "未載入"
         self.model = None
         try:
-            import torch
-            from .discard_model import DiscardNet
-            ck = torch.load(ckpt, map_location="cpu", weights_only=True)
-            m = DiscardNet(channels=ck.get("channels", 128), n_blocks=ck.get("blocks", 8))
-            m.load_state_dict(ck["model_state"])
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            self.model = m.to(self.device).eval()
-            self.torch = torch
+            from .infer import load_net
+
+            def torch_net(pt):
+                from .torch_nets import load_discard
+                return load_discard(pt)
+            self.model = load_net(ckpt, torch_net)
             self.available = True
             self.status = "DiscardNet（只建議捨牌）"
         except Exception as e:                          # keep the app running without it
@@ -134,15 +132,10 @@ class DiscardNetAdvisor:
     def advise(self, state: TableState, ctx: GameContext) -> Optional[Advice]:
         if not (self.available and state.my_turn):
             return None
-        torch = self.torch
         t0 = time.perf_counter()
         ch, sc = encode_discardnet(state, ctx)
-        with torch.inference_mode():
-            c = torch.from_numpy(ch).float().div_(4).unsqueeze(0).to(self.device)
-            s = torch.from_numpy(sc).float().unsqueeze(0).to(self.device)
-            logits, value = self.model(c, s)
-            logits = logits[0].cpu().numpy()
-            value = float(value[0].cpu())
+        logits, value = self.model((ch / 4).astype(np.float32)[None], sc[None])
+        logits, value = logits[0].copy(), float(value[0])
         hand = counts34(state.hand_tids())
         logits[hand == 0] = -1e9                         # only tiles actually in hand
         p = np.exp(logits - logits.max())

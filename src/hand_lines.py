@@ -14,6 +14,7 @@ The fitted geometry has hand_motion's layout (SIDES / TOP dicts) and replaces it
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -89,11 +90,19 @@ class HandLocator:
     """Back-only detector -> fitted hand lines. Call locate(frame) every ~2 s (a few ms on the GPU)."""
 
     def __init__(self, weights, conf: float = 0.5, imgsz: int = 960):
-        from ultralytics import YOLO
-        self.model = YOLO(str(weights))
         self.conf, self.imgsz = conf, imgsz
+        onnx = Path(weights).with_suffix(".onnx")
+        self.onnx = self.model = None
+        if onnx.exists():
+            from .infer import OnnxYolo
+            self.onnx = OnnxYolo(onnx, conf, 0.5, threads=2)
+        else:
+            from ultralytics import YOLO
+            self.model = YOLO(str(weights))
 
     def boxes(self, frame) -> np.ndarray:
+        if self.onnx is not None:
+            return np.array([d[2] for d in self.onnx.detect(frame)], np.float32).reshape(-1, 4)
         import cv2
         if frame.ndim == 3:                              # trained on grayscale, like the tile detector
             frame = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)

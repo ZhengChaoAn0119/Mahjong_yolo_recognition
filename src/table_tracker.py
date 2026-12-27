@@ -2,6 +2,11 @@
 table_tracker.py
 Temporal layer: per-frame TableSnapshot -> stable TableState + game events.
 
+Evidence mode (4P, normal play): a reading is believed because the table adds up on that frame with the
+wall count 余 N, the turn order and my own hand -- not because it stayed on screen. See WALL_LIVE,
+_conserved and _believed. The rest of this header describes the older rules it builds on; their waiting
+times (SLOW_*, NEW_KYOKU_S, ...) apply only while no wall count can be read, and in 3P.
+
 Each zone (hand, dora, each pond, each meld area) is confirmed independently:
 its content must be identical for `stable_frames` consecutive frames before it
 replaces the stable value. A tile flying across the table or a one-frame
@@ -44,13 +49,15 @@ several tiles appearing at once) needs SLOW_ODD_S of persistence. A new kyoku (a
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 
 import numpy as np
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
-from .table_parser import NORTH, SEAT_NAMES, TableSnapshot, Tile, split_melds, valid_set
+from .table_parser import (NORTH, SEAT_NAMES, TableSnapshot, Tile, _order_pond, _sideways_index, split_melds,
+                           valid_set)
 
 
 @dataclass
@@ -138,6 +145,14 @@ CALL_WINDOW_S = 3.0       # a pond tile taken and the new meld must show up with
 # meld areas flicker (one tile misread now and then) and go through a slide-in animation, so a meld
 # reading is voted over a short window instead of needing N identical frames in a row
 MELD_VOTE_S = 0.5
+# Evidence mode (4P, once the wall count 余 N on the screen is readable). Nothing is accepted because it stayed on
+# screen for some time; a frame is believed when the whole table adds up on it:
+#   tiles in the four ponds = tiles drawn (70 - N) - kans, or one less while a player holds a drawn tile
+# (a chi / pon takes one tile away and adds a discard without a draw, so it cancels out). See _conserved.
+WALL_LIVE = 70
+BACK_AS = 31              # a tile back in a concealed kan is read as 白
+SURE = 0.85               # detector confidence that settles a new tile alone (a faint one adds up over readings)
+FIRM = 3.0                # confidence a reading must add up to before it overrules what was already accepted
 TRACE_S = 4.0             # pond / meld readings kept for a debug dump (see _dump_trace)
 MELD_VOTE_SHARE = 0.6
 MELD_FIX_S = 5.0          # a call logged this recently may still be corrected (pon read as chi mid-animation)
@@ -220,6 +235,16 @@ class TableTracker:
         self.state = TableState()
         self.events: List[GameEvent] = []
         self._cand: Dict[str, Tuple[tuple, int, object, float]] = {}   # zone -> (sig, count, value, first_seen)
+        self._info: dict = {}                  # this frame's screen info (see observe_info)
+        self._evidence = False                 # the wall count was readable: evidence mode
+        self._wall: Optional[int] = None       # tiles left in the wall on the last frame that added up
+        self._wall_log: Tuple[list, list] = ([], [])     # (times, counts) of its changes
+        self._wall_discard: Optional[int] = None         # ... when the last discard was logged
+        self._weight: Dict[str, float] = {}    # zone -> confidence its present reading has added up to
+        self._snap_melds0: list = []           # my sets as read on this frame
+        self._slots: List[list] = [[] for _ in range(4)]   # per pond slot: {tile id: confidence added up}
+        self._corner: List[tuple] = []         # (cx, cy, seat): corner tiles whose owner the turn order told
+        self._over_wall: Optional[int] = None  # ... when the hand was declared over
         self._stable_sig: Dict[str, tuple] = {}
         self.phase = PHASE_NOT_TABLE
         self._not_table_n = 0
@@ -245,6 +270,8 @@ class TableTracker:
         self._backs_on = False                 # the detector reports tile backs (model with the `back` class)
         self._open_call: set = set()           # seats that pon/chi'd and have not discarded yet
         self._riichi_seats: set = set()        # seats whose riichi was logged this kyoku
+        self._paid: set = set()                # seats seen paying their 1000 points this kyoku
+        self._sideways: list = [None] * 4      # (pond index, tile) read sideways on the last frame that added up
         self._now = 0.0
         self.dealer: Optional[int] = None      # relative seat of 親, from the game flow (see _set_dealer)
         self._meld_hist: Dict[int, list] = {k: [] for k in range(4)}   # (t, sig, value) in the vote window
@@ -271,6 +298,199 @@ class TableTracker:
         self._dora_logged: tuple = ((), -1e9)  # (indicator set, time) last logged, kept across a new kyoku:
         # the set changes a moment before the new kyoku is confirmed -> not logged twice  # a dora set unlike the confirmed one seen since
 
+    # ── evidence (see WALL_LIVE) ─────────────────────────────────────────────
+    def observe_info(self, reading: Optional[dict]):
+        """What this frame's centre panel shows ({"left": 42, ...}, rule-checked), before update()."""
+        self._info = reading or {}
+
+    def _conserved(self, snap: TableSnapshot, left: Optional[int]) -> bool:
+        """Do the tiles on this one frame add up with its wall count? No while a tile is in flight, hidden by an
+        arm / a window, or read twice."""
+        if left is None:
+            return False
+        now = [sum(len(g) in (2, 4) and len({t.tid for t in g}) == 1 for g in m) for m in snap.melds]
+        # a kan never goes away: a known one counts also while its backs are misread (but not after a new deal)
+        known = [sum(len(g) in (2, 4) for g in (self._stable_sig.get(f"meld{s}") or ())) for s in range(4)]
+        shown = sum(map(len, snap.ponds))
+        return any(shown - (WALL_LIVE - left - kans) in (-1, 0) for kans in {sum(now), sum(map(max, now, known))})
+
+    @staticmethod
+    def _kan_faces(g: List[Tile]) -> List[Tile]:
+        faces = [t for t in g if t.tid != BACK_AS]
+        return faces if len(g) == 3 and len(faces) == 2 and faces[0].tid == faces[1].tid else g
+
+    def _balance(self) -> Optional[int]:
+        """Accepted pond tiles against the wall count: 0 = nobody holds a drawn tile, -1 = somebody does."""
+        ponds = [self._stable_sig.get(f"pond{s}") for s in range(4)]
+        if self._wall is None or None in ponds:
+            return None
+        kans = sum(len(g) in (2, 4) for s in range(4) for g in (self._stable_sig.get(f"meld{s}") or ()))
+        return sum(len(p[0]) for p in ponds) - (WALL_LIVE - self._wall - kans)
+
+    def _state_adds_up(self) -> bool:
+        """Do the accepted ponds agree with the wall count?"""
+        return self._balance() in (-1, 0)
+
+    def _recent(self, t: float, secs: float, draws: int = 1) -> bool:
+        """Is something seen at `t` still part of the present move? Counted in tiles drawn since; only without
+        a wall count in seconds."""
+        if not self._evidence or self._wall is None:
+            return self._now - t <= secs
+        i = bisect_right(self._wall_log[0], t) - 1
+        return i < 0 or self._wall_log[1][i] - self._wall <= draws
+
+    @staticmethod
+    def _new_tile_conf(zone: str, old, value) -> float:
+        """Confidence of the least certain tile a reading adds or changes."""
+        if zone == "hand":
+            tiles = list(value[0]) + ([value[1]] if value[1] is not None else [])
+            have = Counter((old[0] + ((old[1],) if old[1] is not None else ())) if old else ())
+        elif zone.startswith("pond"):
+            tiles, have = list(value[0]), Counter()
+            seq = old[0] if old else ()
+            tiles = [t for i, t in enumerate(tiles) if i >= len(seq) or seq[i] != t.tid]
+        elif zone.startswith("meld"):
+            tiles = [t for g in value for t in g]
+            have = Counter(t for g in (old or ()) for t in g)
+        else:
+            tiles, have = list(value), Counter(old or ())
+        conf = 1.0
+        for t in tiles:
+            if have[t.tid] > 0:
+                have[t.tid] -= 1
+            else:
+                conf = min(conf, t.conf)
+        return conf
+
+    def _due(self) -> Optional[int]:
+        """The seat that discards next: after a call its caller, else the one after the last discarder."""
+        for a in reversed(self.actions):
+            if a["type"] == "call":
+                return a["seat"]
+            if a["type"] == "discard":
+                return (a["seat"] + 1) % 4
+        return self.dealer
+
+    def _settle_corners(self, snap: TableSnapshot):
+        """Where two ponds meet, a tile may be read into the neighbour's (mostly a sideways riichi tile). When a
+        pond grows by a corner tile out of turn and the other seat of that corner is the one to discard, the
+        tile is theirs, and stays theirs for the rest of the kyoku."""
+        due = self._due()
+        for s in range(4):
+            old = self._stable_sig.get(f"pond{s}")
+            for t in list(snap.ponds[s]):
+                q = next((q for cx, cy, q in self._corner if q != s and abs(cx - t.cx) <= FIX_TOL * min(t.w, t.h)
+                          and abs(cy - t.cy) <= FIX_TOL * min(t.w, t.h)), None)
+                if q is None and due is not None and due != s and due in t.corner and old is not None \
+                        and len(snap.ponds[s]) == len(old[0]) + 1 \
+                        and tuple(u.tid for u in snap.ponds[s] if u is not t) == old[0]:
+                    q = due
+                    self._corner.append((t.cx, t.cy, q))
+                if q is None:
+                    continue
+                snap.ponds[s] = [u for u in snap.ponds[s] if u is not t]
+                snap.ponds[q] = _order_pond(q, snap.ponds[q] + [t])
+                for k in (s, q):
+                    snap.riichi_tile[k] = _sideways_index(k, snap.ponds[k])
+
+    def _settle_pond(self, s: int, tiles: List[Tile]) -> List[Tile]:
+        """Every pond slot is read again on each frame: its tile is the one its readings add up to, so a faint
+        tile that flips between two kinds neither hides a new discard nor rewrites the pond back and forth."""
+        old = self._stable_sig.get(f"pond{s}")
+        slots, out = self._slots[s], []
+        if old is None or not len(old[0]) <= len(tiles) <= len(old[0]) + 1:
+            return tiles
+        seq = [t.tid for t in tiles]
+        if sum(a != b for a, b in zip(old[0], seq)) > 2:           # a tile in the middle is hidden: all moved up
+            return tiles
+        while len(slots) < len(old[0]):
+            slots.append({old[0][len(slots)]: SURE})
+        for i, t in enumerate(tiles):
+            if i >= len(old[0]):                                   # new: _believed decides
+                out.append(t)
+                continue
+            v = slots[i]
+            v[t.tid] = v.get(t.tid, 0.0) + t.conf
+            best = max(v, key=v.get)
+            out.append(t if best == t.tid else replace(t, tid=best, aka=False))
+        return out
+
+    def _correct_slot(self, s: int, old, new, now: float):
+        """A pond slot turned out to be another tile: its discard in the log is rewritten."""
+        shown: List[dict] = []                           # the discards still lying in the pond, in order
+        for a in self.actions:
+            if a["type"] == "discard" and a["seat"] == s:
+                shown.append(a)
+            elif a["type"] == "call" and a.get("from") == s and shown and shown[-1]["tile"] in a["tiles"]:
+                shown.pop()
+        for i, (x, y) in enumerate(zip(old[0], new[0])):
+            if x != y and i < len(shown) and shown[i]["tile"] == x:
+                a = shown[i]
+                a["tile"] = y
+                if a.get("drawn") is not None and a.get("tsumogiri") is not None:
+                    a["tsumogiri"] = a["drawn"] == y
+                self._event(now, "fix", s, [y], f"{SEAT_NAMES[s]} 捨牌更正：{_tn([x])} → {_tn([y])}")
+
+    def _believed(self, zone: str, old, sig, legal: bool, added: bool) -> bool:
+        """Evidence mode: is this reading of `zone`, on a frame that adds up, good enough to accept?"""
+        w = self._weight.get(zone, 0.0)
+        if old is None:
+            return w >= SURE
+        if zone == "hand":
+            sets = sum(len(g) >= 2 for g in self._snap_melds0)
+            n = len(sig[0]) + (sig[1] is not None) + 3 * sets
+            return w >= SURE if n in (13, 14) else w >= FIRM      # else mid-animation, or my set is not read yet
+        if zone.startswith("pond"):
+            if _same_len(zone, old, sig) and sum(a != b for a, b in zip(old[0], sig[0])) <= 2:
+                return True                              # a slot's readings added up to another tile
+            if not legal:                                # only when what was accepted is known to be off
+                return w >= FIRM and not self._state_adds_up()
+        if not legal:
+            return w >= FIRM
+        if zone.startswith("pond") and added:
+            # a discard follows a draw (the wall shrank since the last one) or a call
+            s = int(zone[-1])
+            if s == 0 and self._n_hand_raw % 3 != 1:
+                return False                             # my tile lies in the pond only once it left my hand
+            if self._due() not in (None, s) and not self._set_pending(s):
+                return w >= FIRM                         # not their turn: a tile picked up with the mouse, an arm
+            moved = self._wall_discard is None or self._wall is None or self._wall < self._wall_discard
+            if not (moved or s in self._called_since or s in self._open_call):
+                m = self._cand.get(f"meld{s}")
+                if not m or m[0] == self._stable_sig.get(f"meld{s}"):
+                    return w >= FIRM
+        return w >= SURE
+
+    def _set_pending(self, seat: int) -> bool:
+        """A legal new set of the seat is shown but waits for its discard (an open kan, see _meld_confirmed)."""
+        old, c = self._stable_sig.get(f"meld{seat}"), self._cand.get(f"meld{seat}")
+        return old is not None and c is not None and c[0] != old and self._legal(f"meld{seat}", old, c[0])
+
+    def _wall_evidence(self, snap: TableSnapshot, n_hand: int, now: float) -> bool:
+        """Follow the wall count on a frame that adds up. True when it shows a new deal: within a kyoku the wall
+        only shrinks, so more tiles left than before means the tiles were dealt anew."""
+        left = self._info["left"]
+        mine = n_hand + 3 * sum(len(g) >= 2 for g in snap.melds[0])
+        if mine not in (13, 14):
+            return False
+        fresh = self._wall is None and not any(snap.ponds)
+        if fresh or self._wall is not None and left > self._wall:
+            return True
+        if self.phase == PHASE_RESULT and self._over_wall is not None and left < self._over_wall:
+            # someone drew after the "win" / "draw" screen: the hand never ended, take the marker back
+            for log in (self.actions, self.history):
+                if log and (log[-1]["type"] == "win" or log[-1]["type"] == "draw" and "tile" not in log[-1]):
+                    log.pop()
+            self.phase, self._hand_over, self._over_wall = PHASE_TABLE, False, None
+        self._see_wall(left, now)
+        return False
+
+    def _see_wall(self, left: int, now: float):
+        if left != self._wall:
+            self._wall = left
+            self._wall_log[0].append(now)
+            self._wall_log[1].append(left)
+
     # ── game rules ───────────────────────────────────────────────────────────
     def _legal(self, zone: str, old, new) -> bool:
         if not _is_legal(zone, old, new):
@@ -284,6 +504,8 @@ class TableTracker:
                 return self._last_discarder != s or s in self._called_since
             if len(n) == len(o) - 1:                     # taken: only if another seat now shows it in a new set
                 tile = o[-1]
+                if self._evidence and self._last_discarder not in (None, s):
+                    return False                         # only the latest discard can be called
                 for k in range(4):
                     if k == s:
                         continue
@@ -332,7 +554,7 @@ class TableTracker:
                     wrong = True
                 break
         for p, t, t0 in self._takes:
-            if t in g and self._now - t0 <= CALL_WINDOW_S and p != seat:
+            if t in g and self._recent(t0, CALL_WINDOW_S) and p != seat:
                 if ok(p):
                     return p
                 wrong = True
@@ -344,7 +566,7 @@ class TableTracker:
                 wrong = True
         # a discard taken before it held still: a raw reading of that pond showed it as a new last tile
         for t0, z, raw in self._trace:
-            if not z.startswith("pond") or int(z[-1]) == seat or self._now - t0 > CALL_WINDOW_S:
+            if not z.startswith("pond") or int(z[-1]) == seat or not self._recent(t0, CALL_WINDOW_S):
                 continue
             k, old = int(z[-1]), self._stable_sig.get(z)
             n_old = len(old[0]) if old else 0
@@ -393,7 +615,7 @@ class TableTracker:
         the move after it). Logged before the discard. Not when the seat was seen drawing (its normal turn)."""
         z = f"meld{seat}"
         c, old = self._cand.get(z), self._stable_sig.get(z)
-        if not c or c[0] == old or c[1] < self.stable_frames or old is None or not self._legal(z, old, c[0]):
+        if not c or c[0] == old or c[1] < (1 if self._evidence else self.stable_frames) or old is None or not self._legal(z, old, c[0]):
             return False
         news = _new_groups(old, c[0])
         drew = self._drew if seat == 0 else self._opp_drawn_seen[seat]
@@ -424,7 +646,7 @@ class TableTracker:
         st = self.state
         now = Counter(x.tid for x in st.hand + ([st.drawn] if st.drawn is not None else []))
         return any(hw[t] + (self._my_drawn == t) >= need for hw in self._waiting_hands()) or now[t] >= need \
-            or any(h[t] >= need for t0, h in self._hand_full if self._now - t0 <= HAND_FULL_S)
+            or any(h[t] >= need for t0, h in self._hand_full if self._recent(t0, HAND_FULL_S, 2))
 
     def _too_many_copies(self, seat: int, new) -> bool:
         """No tile shows more than 4 times: every meld (a concealed kan's 2 faces = 4), the ponds (but a
@@ -462,14 +684,13 @@ class TableTracker:
     def _waiting_hands(self) -> List[Counter]:
         prev, t = self._hand_waiting_prev
         out = [self._hand_waiting] if self._hand_waiting is not None else []
-        if prev is not None and self._now - t <= CALL_WINDOW_S:
+        if prev is not None and self._recent(t, CALL_WINDOW_S):
             out.append(prev)
         return out
 
     def _recent_take(self, tile: int, seat: int) -> bool:
         """Did another seat's pond just give up `tile` (applied or still pending in the candidates)?"""
-        now = self._now
-        if any(p != seat and t == tile and now - t0 <= CALL_WINDOW_S for p, t, t0 in self._takes):
+        if any(p != seat and t == tile and self._recent(t0, CALL_WINDOW_S) for p, t, t0 in self._takes):
             return True
         for k in range(4):
             old, cand = self._stable_sig.get(f"pond{k}"), self._cand.get(f"pond{k}")
@@ -520,12 +741,13 @@ class TableTracker:
         if scene is not None and scene != "play":
             if scene in RESULT_SCENES:
                 if self.phase != PHASE_RESULT:
-                    self.phase = PHASE_RESULT
+                    self.phase, self._over_wall = PHASE_RESULT, self._wall
                     self._event(now, "result", -1, [], f"── {RESULT_SCENES[scene]} ──")
                     self._act({"t": now, "type": scene})
             else:
                 self.phase = PHASE_NOT_TABLE
             self._not_table_n = 0
+            self._weight.clear()
             self._cand.clear()                  # nothing seen on these screens counts toward stability
             for h in self._meld_hist.values():
                 h.clear()
@@ -536,6 +758,12 @@ class TableTracker:
                 self.phase = PHASE_NOT_TABLE
             return False
         self._not_table_n = 0
+        for s in range(4):                               # one back of a concealed kan missed: 白 x x is no other set
+            snap.melds[s] = [self._kan_faces(g) for g in snap.melds[s]]
+        left = None if self.sanma else self._info.get("left")
+        adds_up = self._conserved(snap, left)
+        self._evidence = not self.sanma and (self._evidence or adds_up)
+        self._snap_melds0 = snap.melds[0]
 
         n_hand = len(snap.hand) + (snap.drawn is not None)
         self._n_hand_raw = n_hand
@@ -566,7 +794,7 @@ class TableTracker:
                     self._opp_hole_seen[o] = True
             else:
                 self._opp_hole_n[o] = 0
-        if not any(snap.ponds) and n_hand == 14 and self.dealer is None and self.phase == PHASE_TABLE                 and self._cand.get("hand", (None, 0))[1] >= 10:
+        if not any(snap.ponds) and n_hand == 14 and self.dealer is None and self.phase == PHASE_TABLE                 and (self._evidence and self._wall == WALL_LIVE - 1 or self._cand.get("hand", (None, 0))[1] >= 10):
             self._set_dealer(0, now)                     # dealt 14 tiles before any discard
         if self.phase == PHASE_TABLE and self._abortive_reveal(snap, now):
             return False
@@ -580,7 +808,16 @@ class TableTracker:
         else:
             self._dora_new_since = None
         dora_new = self._dora_new_since is not None and now - self._dora_new_since >= DORA_NEW_S
-        if not any(snap.ponds) and not any(_meld_tiles_besides_kita(m) for m in snap.melds) and n_hand >= 13:
+        if self._evidence:
+            if adds_up and self._wall_evidence(snap, n_hand, now):
+                self._new_kyoku(now)
+                self._see_wall(left, now)
+                for s in range(4):                       # dealt anew: no ponds, no sets (a stray box is no set)
+                    self._stable_sig[f"pond{s}"], self._stable_sig[f"meld{s}"] = ((), None), ()
+                if any(snap.ponds):
+                    self._seed_ponds(snap, n_hand, now)
+                    self._wall_discard = left
+        elif not any(snap.ponds) and not any(_meld_tiles_besides_kita(m) for m in snap.melds) and n_hand >= 13:
             self._empty_since = self._empty_since or now
             if not self.actions:
                 self._log_from_start = True          # a fresh deal seen before any move: the log will be complete
@@ -593,6 +830,12 @@ class TableTracker:
                 self._seed_ponds(snap, n_hand, now)
 
         self._repair_melds(snap)
+        if self._evidence and adds_up and self._wall is not None and left > self._wall:
+            return False                                 # the wall was refilled, the hands are still being dealt
+        if self._evidence and adds_up:
+            self._settle_corners(snap)
+            for s in range(4):
+                snap.ponds[s] = self._settle_pond(s, snap.ponds[s])
         zones = self._zones(snap)
         self._trace = [x for x in self._trace if now - x[0] <= TRACE_S]
         for zone, (sig, value) in zones.items():           # candidate bookkeeping
@@ -601,6 +844,16 @@ class TableTracker:
                 last = next((x[2] for x in reversed(self._trace) if x[1] == zone), None)
                 if last != sig:
                     self._trace.append((now, zone, sig))
+            if self._evidence:
+                if zone.startswith("meld"):
+                    self._meld_raw[int(zone[-1])] = sig
+                if zone != "hand" and not adds_up:       # something is hidden or in flight: this frame says nothing
+                    continue
+                same = prev is not None and prev[0] == sig
+                c = self._new_tile_conf(zone, self._stable_sig.get(zone), value)
+                self._weight[zone] = (self._weight.get(zone, 0.0) if same else 0.0) + c
+                self._cand[zone] = (sig, prev[1] + 1 if same else 1, value, prev[3] if same else now)
+                continue
             if zone.startswith("meld"):
                 k = int(zone[-1])
                 self._meld_raw[k] = sig
@@ -616,12 +869,18 @@ class TableTracker:
         if self.phase == PHASE_RESULT:          # hand over: wait for the next deal (handled above)
             return False
 
+        if self._evidence:
+            zones = {z: v for z, v in zones.items() if z in self._cand and (adds_up or z == "hand")}
+
         def illegal(zone):
             old, sig = self._stable_sig.get(zone), self._cand[zone][0]
             return old is not None and old != sig and not self._legal(zone, old, sig)
 
-        between = self.phase == PHASE_BETWEEN
-        if not between:
+        between = self.phase == PHASE_BETWEEN and not self._evidence
+        if self._evidence:
+            if adds_up:
+                self.phase = PHASE_TABLE
+        elif not between:
             long_illegal = [z for z in zones if illegal(z) and now - self._cand[z][3] >= BETWEEN_S]
             if len(long_illegal) >= 2:
                 self.phase, between = PHASE_BETWEEN, True
@@ -637,9 +896,13 @@ class TableTracker:
         for zone in order:
             sig, count, value, first = self._cand[zone]
             old = self._stable_sig.get(zone)
-            if old == sig or count < self.stable_frames:
+            if old == sig or count < self.stable_frames and not self._evidence:
                 continue
             legal = self._legal(zone, old, sig)
+            if self._evidence:
+                added = zone.startswith("pond") and old is not None and len(sig[0]) == len(old[0]) + 1
+                if not self._believed(zone, old, sig, legal, added):
+                    continue
             if zone.startswith("meld") and self._log_from_start and self._matches_log(int(zone[-1]), sig) \
                     and not self._matches_log(int(zone[-1]), old or ()):
                 # exactly this kyoku's logged calls: nothing new to log, and a stable reading that differs was
@@ -663,7 +926,8 @@ class TableTracker:
                 # a reading no game move explains is never adopted mid-kyoku (it stuck all kyoku and broke
                 # Mortal: 20261212_202024 15:14). Only its legal part (a call it holds) or a reading that
                 # matches the log (above) gets in. Held long enough: keep a debug dump, once per reading.
-                if now - first >= SLOW_ODD_S and self._dumped.get(zone) != sig:
+                if (self._weight.get(zone, 0) >= FIRM if self._evidence else now - first >= SLOW_ODD_S) \
+                        and self._dumped.get(zone) != sig:
                     self._dumped[zone] = sig
                     s_ = int(zone[-1])
                     self._dump_trace(zone, old, sig, now)
@@ -672,7 +936,7 @@ class TableTracker:
                         continue
                     self._event(now, "fix", s_, [], f"{SEAT_NAMES[s_]} 副露讀到不合規則的組合（未採用）")
                 continue
-            if not legal:
+            if not legal and not self._evidence:
                 need = RESYNC_S if between else (SLOW_FIX_S if _same_len(zone, old, sig) else SLOW_ODD_S)
                 if now - first < need:
                     continue
@@ -681,7 +945,10 @@ class TableTracker:
                 self._apply(zone, value, old, sig, now)
             else:
                 self._apply(zone, value, None, sig, now)       # silent: no bogus discard / call events
-                if zone.startswith("pond") and not between:
+                if zone.startswith("pond") and self._evidence:
+                    if _same_len(zone, old, sig):
+                        self._correct_slot(int(zone[-1]), old, sig, now)
+                elif zone.startswith("pond") and not between:
                     self._correct_discard(int(zone[-1]), old, sig, now)
                 if between:
                     resynced.append(zone)
@@ -696,6 +963,8 @@ class TableTracker:
                         continue
                     self._event(now, "fix", s, [], f"{SEAT_NAMES[s] if s >= 0 else ''} {what}辨識修正（不合規則，未記為動作）")
             changed = True
+        if self._evidence and adds_up:
+            changed |= self._see_riichi(snap, now)
         self._log_kyoku_dora(now)
         if between:
             if resynced:
@@ -719,7 +988,7 @@ class TableTracker:
             if n % 3 == 2:                             # my turn's full hands: what a concealed / added kan takes from
                 full = Counter(t.tid for t in st.hand + ([st.drawn] if st.drawn is not None else []))
                 # kept a while: the rinshan draw can replace it before the kan's reading has held (12-12 19:03)
-                self._hand_full = [(t0, h) for t0, h in self._hand_full if now - t0 <= HAND_FULL_S] + [(now, full)]
+                self._hand_full = [(t0, h) for t0, h in self._hand_full if self._recent(t0, HAND_FULL_S, 2)] + [(now, full)]
             if n % 3 == 1:
                 hw = Counter(t.tid for t in st.hand + ([st.drawn] if st.drawn is not None else []))
                 if hw != self._hand_waiting:
@@ -758,11 +1027,14 @@ class TableTracker:
             old_seq = old_sig[0] if old_sig else ()
             new_seq = new_sig[0]
             st.ponds[s] = pond
-            st.riichi[s] = riichi_idx is not None or s in self._riichi_seats
+            # evidence mode: a tile just put down may look sideways while the hand covers part of it
+            st.riichi[s] = s in self._riichi_seats or riichi_idx is not None and (first or not self._evidence)
             if first:
                 return
             if len(new_seq) == len(old_seq) + 1 and new_seq[:-1] == old_seq:
-                riichi = riichi_idx == len(new_seq) - 1
+                if self._evidence and s in self._riichi_seats and s not in self._paid and self._info.get("scores"):
+                    self._withdraw_riichi(s, now)
+                riichi = riichi_idx == len(new_seq) - 1 and not self._evidence      # see _see_riichi
                 tsumogiri = None                                # None = not seen (e.g. hidden by the arm)
                 drawn = self._my_drawn if s == 0 else None      # my draw of this turn (Mortal's rebuild)
                 if s == 0 and drawn is None and not self._drew:
@@ -773,8 +1045,10 @@ class TableTracker:
                     tsumogiri = self._my_drawn == new_seq[-1] and not self._hand_gap_seen
                     self._my_drawn = None
                     self._drew = False
-                elif s in self._called_since or s in self._open_call:
-                    tsumogiri = False                           # the discard after a call comes from the hand
+                elif s in self._open_call:
+                    tsumogiri = False                           # no draw after a chi / pon (after a kan there is one)
+                elif s in self._riichi_seats:
+                    tsumogiri = True                            # the hand is fixed after riichi
                 elif self._opp_drawn_seen[s]:
                     tsumogiri = not self._opp_hole_seen[s]
                 if s != 0:
@@ -807,8 +1081,12 @@ class TableTracker:
                         sum(a["type"] == "discard" for a in self.actions) == 1:
                     self._set_dealer(s, now)
                 self._last_discarder, self._called_since = s, set()
+                self._wall_discard = self._wall
+                if self._balance() == -1:                       # the next seat has drawn already on this frame
+                    self._wall_discard += 1
                 self._open_call.discard(s)
             elif len(new_seq) == len(old_seq) - 1 and new_seq == old_seq[:-1]:
+                del self._slots[s][len(new_seq):]
                 a = self._sourceless_call(s, old_seq[-1])
                 if a is not None:                               # the meld showed first: give it its source
                     a["from"] = s
@@ -835,7 +1113,7 @@ class TableTracker:
                     new_groups.remove(g)
             if not new_groups:
                 return
-            self._takes = [x for x in self._takes if now - x[2] <= take_window]
+            self._takes = [x for x in self._takes if self._recent(x[2], take_window)]
             late = False
             for g in new_groups:
                 kind = self._call_kind(g, old_sig)
@@ -848,6 +1126,11 @@ class TableTracker:
                             break
                     if kind == "槓" and src is None:
                         kind = "暗槓"
+                    if src is None:                             # its pond still shows the tile: that slot is free now
+                        for k in range(4):
+                            p = self._stable_sig.get(f"pond{k}")
+                            if k != s and k == self._last_discarder and p and p[0] and p[0][-1] in g:
+                                del self._slots[k][len(p[0]) - 1:]
                 text = f"{SEAT_NAMES[s]} {kind} {_tn(g)}"
                 if src is not None:
                     text += f"（{SEAT_NAMES[src]}的牌）"
@@ -862,7 +1145,8 @@ class TableTracker:
                     hi = next((i for i in range(len(self.history) - 1, -1, -1)
                                if self.history[i] is self.actions[pos + 1]), len(self.history))
                     self.history.insert(hi, act)
-                    self.actions[pos + 1]["tsumogiri"] = False    # the discard after a call is from the hand
+                    if kind != "槓":
+                        self.actions[pos + 1]["tsumogiri"] = False    # no draw after a chi / pon
                 else:
                     self._act(act)
                 self._call_event[id(act)] = ev
@@ -905,11 +1189,11 @@ class TableTracker:
             self._reveal_since = None
             return False
         self._reveal_since = self._reveal_since or now
-        if now - self._reveal_since < 0.3:
+        if not self._evidence and now - self._reveal_since < 0.3:
             return False
         s = max((1, 2, 3), key=lambda k: sum(len(g) for g in snap.melds[k]))
         self.phase = PHASE_RESULT
-        self._hand_over = True
+        self._hand_over, self._over_wall = True, self._wall
         self._event(now, "result", s, [], f"── 流局：{SEAT_NAMES[s]} 九種九牌 ──")
         self._act({"t": now, "type": "draw", "reason": "九種九牌", "seat": s})
         self._cand.clear()
@@ -923,7 +1207,7 @@ class TableTracker:
         found = []
         for g in _new_groups(old, sig):
             if len(g) == 3 and valid_set(g, self.sanma) and any(
-                    p != s and t in g and now - t0 <= CALL_WINDOW_S + SLOW_ODD_S
+                    p != s and t in g and self._recent(t0, CALL_WINDOW_S + SLOW_ODD_S)
                     and (len(set(g)) == 1 or p == (s + 3) % 4) for p, t, t0 in self._takes):
                 if self._legal(zone, old, tuple(old or ()) + (g,)):     # every rule of a call, not only its shape
                     found.append(g)
@@ -1002,7 +1286,7 @@ class TableTracker:
         """A call logged moments ago that holds `tile` but found no pond it came from (the pond was hidden
         by the arm and gave the tile up only after the meld was logged)."""
         for a in reversed(self.actions):
-            if self._now - a["t"] > CALL_WINDOW_S:
+            if not self._recent(a["t"], CALL_WINDOW_S):
                 break
             if a["type"] == "call" and a["seat"] != pond_seat and a.get("from") is None                     and a.get("kind") in ("吃", "碰", "槓") and tile in a["tiles"]:
                 return a
@@ -1010,7 +1294,7 @@ class TableTracker:
 
     def _called_candidates(self, seat: int) -> List[int]:
         """Tiles `seat` may just have called: the latest discard (if someone else's) and recent takes."""
-        out = [t for p, t, t0 in self._takes if p != seat and self._now - t0 <= CALL_WINDOW_S]
+        out = [t for p, t, t0 in self._takes if p != seat and self._recent(t0, CALL_WINDOW_S)]
         for a in reversed(self.actions):
             if a["type"] == "discard":
                 if a["seat"] != seat:
@@ -1116,7 +1400,7 @@ class TableTracker:
             return False
         for a in reversed(self.actions):
             if a["type"] == "call" and a["seat"] == s and sorted(a["tiles"]) == sorted(gone[0]) \
-                    and now - a["t"] <= MELD_FIX_S:
+                    and self._recent(a["t"], MELD_FIX_S, 4):
                 before = f"{a['kind']} {_tn(a['tiles'])}"
                 a["tiles"] = list(new[0])
                 a["kind"] = self._call_kind(new[0], [g for g in sig if g != new[0]])
@@ -1135,7 +1419,7 @@ class TableTracker:
         if not o or len(o) != len(n) or o[:-1] != n[:-1] or o[-1] == n[-1]:
             return
         for a in reversed(self.actions):
-            if now - a["t"] > MELD_FIX_S:
+            if not self._recent(a["t"], MELD_FIX_S, 4):
                 return
             if a["type"] == "discard" and a["seat"] == s:
                 if a["tile"] != o[-1]:
@@ -1165,10 +1449,10 @@ class TableTracker:
         if self._dora_kyoku_logged or not ind or self._n_hand_raw < 13 or self.phase != PHASE_TABLE:
             return
         cand = self._cand.get("dora")
-        if cand is None or cand[0] != self._stable_sig.get("dora") or now - cand[3] < DORA_HOLD_S:
+        if cand is None or cand[0] != self._stable_sig.get("dora") or not self._evidence and now - cand[3] < DORA_HOLD_S:
             return                                        # the indicator flips over during the deal
         self._dora_kyoku_logged = True
-        if tuple(ind) == self._dora_logged[0] and now - self._dora_logged[1] < 5.0:
+        if tuple(ind) == self._dora_logged[0] and not self._evidence and now - self._dora_logged[1] < 5.0:
             return                                        # logged just before this kyoku was confirmed
         self._dora_logged = (tuple(ind), now)
         self._event(now, "dora", -1, ind, f"寶牌指示 {_tn(ind)} → 寶牌 " + _tn([dora_of(t, self.sanma) for t in ind]))
@@ -1176,8 +1460,9 @@ class TableTracker:
     def _new_kyoku(self, now):
         events, version, sanma = self.events, self.state.version, self.sanma
         history, event_log, dora_logged = self.history, self.event_log, self._dora_logged
-        dumps = self.debug_dumps
+        dumps, info, evidence, melds0 = self.debug_dumps, self._info, self._evidence, self._snap_melds0
         self.__init__(self.stable_frames, self.max_events)
+        self._info, self._evidence, self._snap_melds0, self._now = info, evidence, melds0, now
         self.events, self.sanma, self._dora_logged = events, sanma, dora_logged
         self.history, self.event_log, self.debug_dumps = history, event_log, dumps   # a recording keeps them all
         self.history.append({"t": now, "type": "new_kyoku"})
@@ -1250,9 +1535,42 @@ class TableTracker:
         i = next((i for i in range(len(self.history) - 1, -1, -1) if self.history[i] is last), len(self.history))
         self.history.insert(i, a)
 
+    def _withdraw_riichi(self, s: int, now: float):
+        """Game rule: a riichi that stands is paid before anyone draws again. The seat discards once more and its
+        1000 points were never paid: the tile only looked sideways."""
+        self._riichi_seats.discard(s)
+        self.state.riichi[s] = False
+        for a in self.actions:
+            if a["type"] == "discard" and a["seat"] == s:
+                a["riichi"] = False
+        for log in (self.actions, self.history):
+            i = next((i for i in range(len(log) - 1, -1, -1) if log[i]["type"] == "riichi" and log[i]["seat"] == s), None)
+            if i is not None:
+                del log[i]
+        self._event(now, "fix", s, [], f"{SEAT_NAMES[s]} 立直撤回（沒有支付 1000 點）")
+
+    def _see_riichi(self, snap: TableSnapshot, now: float) -> bool:
+        """Evidence mode, on a frame that adds up: a seat's last discard lies sideways on this frame and did on the
+        one before too, the tile being the same -> its riichi. (All false ones of 7 recordings looked sideways only on
+        the frame they landed on.) The 1000 points paid say it as well, see declare_riichi."""
+        new = False
+        for s in range(4):
+            pond, i = snap.ponds[s], snap.riichi_tile[s]
+            key = None if i is None or i != len(pond) - 1 else (i, pond[i].tid)
+            seen, self._sideways[s] = self._sideways[s], key
+            if key is None or key != seen or s in self._riichi_seats:
+                continue
+            a = next((a for a in reversed(self.actions) if a["type"] == "discard" and a["seat"] == s), None)
+            if a is not None and a["tile"] == key[1] and _sig(self.state.ponds[s]) == _sig(pond):
+                a["riichi"] = True
+                new |= self.declare_riichi(s, now, "pond")
+        return new
+
     def declare_riichi(self, s: int, now: float, source: str) -> bool:
         """Log a riichi once per seat and kyoku. source: "pond" (sideways discard) or "score"
         (the seat paid 1000 into the riichi sticks). Returns True if it was new."""
+        if source == "score":
+            self._paid.add(s)
         if s in self._riichi_seats:
             return False
         self._riichi_seats.add(s)
