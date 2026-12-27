@@ -2,7 +2,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-A Windows desktop app that watches a Mahjong Soul (雀魂) table, reads every tile on it with YOLOv8, rebuilds the game as a structured log, and suggests the next move. Built end to end by one person: data collection and labeling, model training, inference optimization, game-state tracking and UI.
+A Windows desktop app that watches a Mahjong Soul (雀魂) table, reads every tile on it with YOLOv8, rebuilds the game as a structured log, and suggests the next move. Built end to end by one person: data collection and labeling, model training, inference optimization, game-state tracking and UI. Developed [with AI assistance](#ai-assistance).
 
 ![Two turns of a real game: the app marks the tile to discard, then recommends riichi](docs/images/gameplay.gif)
 
@@ -199,6 +199,10 @@ scripts/        Mortal setup
 - Mortal advises on 4-player games only.
 - DiscardNet's training data encoded red 5m and red 5s incorrectly, so the released weights ignore those two inputs. The data builder is fixed; the model has not been retrained.
 - Training scripts for the supporting models are not included.
+
+## AI assistance
+
+This project was developed with the help of [Claude Code](https://claude.com/claude-code), an AI coding assistant. It was used for writing and refactoring code, testing, and documentation, and is credited as a co-author in the commit history.
 
 ## Credits
 
