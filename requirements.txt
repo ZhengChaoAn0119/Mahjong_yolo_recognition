@@ -1,0 +1,13 @@
+# For GPU use, install the CUDA build of PyTorch first (https://pytorch.org/get-started/locally/)
+torch>=2.6
+torchvision>=0.21
+ultralytics>=8.4
+opencv-python>=4.10
+numpy>=1.26,<3
+numba>=0.60
+mss>=10
+pillow>=10
+pywin32>=305; sys_platform == "win32"
+
+# optional, NVIDIA GPU only: faster full-table detector (then run training/full_table/export.py)
+# tensorrt

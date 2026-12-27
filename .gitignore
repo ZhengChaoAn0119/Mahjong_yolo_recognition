@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# outputs
+/runs/
+/recordings/
+/logs/
+*.cache
+*.engine
+*.onnx
+
+# local dataset parts: raw captures, generated copies, Tenhou logs
+/dataset/full_table/images_raw/
+/dataset/full_table/images_color/
+/dataset/full_table_aug/
+/dataset/tenhou/
+
+# base weights Ultralytics downloads
+/yolo*.pt
+
+# downloaded and built by scripts/setup_mortal.py
+/third_party/
