@@ -19,6 +19,7 @@ Record fields:
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -108,7 +109,8 @@ class AdviceLog:
     A record equal to the previous one (same state and answer, only a newer version) is not repeated."""
 
     def __init__(self, path: Optional[Path] = None):
-        if path is None:
+        # the packaged app keeps nothing of its users' games on disk
+        if path is None and not getattr(sys, "frozen", False):
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             path = LOG_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
         self.path = path
@@ -122,6 +124,9 @@ class AdviceLog:
             if self.records and _same(self.records[-1], r):
                 return None
             self.records.append(r)
+            if self.path is None:
+                del self.records[:-1]                  # only the last one, to tell a repeat
+                return r
             try:
                 if self._f is None:
                     self._f = open(self.path, "a", encoding="utf-8")

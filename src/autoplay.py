@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,15 +116,19 @@ def _room_score(frame: np.ndarray, name: str) -> float:
     return float(cv2.matchTemplate(frame[y1:y2, x1:x2], templates()[name], cv2.TM_CCOEFF_NORMED).max())
 
 
-def room_guard(path: Optional[Path] = None) -> bool:
-    """Is auto-play limited to friend rooms? Yes, unless the developer's file says false in so many words. The
-    packaged app does not look for the file, so its users cannot switch the guard off."""
+def dev_setting(name: str, path: Optional[Path] = None):
+    """A value of the developer's file, None when it is not there. The packaged app does not look for the file."""
     if getattr(sys, "frozen", False):
-        return True
+        return None
     try:
-        return json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get("room_guard") is not False
+        return json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get(name)
     except (OSError, ValueError, AttributeError):
-        return True
+        return None
+
+
+def room_guard(path: Optional[Path] = None) -> bool:
+    """Is auto-play limited to friend rooms? Yes, unless the developer's file says false in so many words."""
+    return dev_setting("room_guard", path) is not False
 
 
 def ranked_room(frame: np.ndarray) -> bool:
@@ -336,12 +341,14 @@ class AutoPlayer(threading.Thread):
         self._takeover = False
         self._turn_since: Optional[Tuple[tuple, float]] = None
         self._buttons_since: Optional[Tuple[int, float]] = None
+        self._button_tries = 0                           # clicks on the buttons of _buttons_since
         self.stats: Counter = Counter()
         self.log: List[dict] = []
 
     def on_status(self, text: str):
         """Every status change also goes to runs/autoplay/events.log (why it paused / stopped is otherwise only
         a toast: live 20261218_225923 stopped 2 s after a click and nothing told why)."""
+        self._trace("status", text=text)
         if not self.debug:
             self._ui_status(text)
             return
@@ -352,6 +359,25 @@ class AutoPlayer(threading.Thread):
         except OSError:
             pass
         self._ui_status(text)
+
+    def record_to(self, out: Optional[Path]):
+        """Keep clicks and pictures of what went wrong in this folder (src/game_recorder.py); None ends it."""
+        self._write_summary()
+        if out is not None:
+            self.stats, self.log = Counter(), []
+        self.out = out
+
+    def _trace(self, kind: str, **more):
+        out = self.out
+        if out is None:
+            return
+        t = time.time()
+        row = {"t": round(t, 3), "time": time.strftime("%H:%M:%S", time.localtime(t)), "kind": kind, **more}
+        try:
+            with open(out / "clicks.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        except OSError:                                  # a record must never stop the player
+            pass
 
     # ── control ──
     def toggle(self):
@@ -395,6 +421,7 @@ class AutoPlayer(threading.Thread):
                     self._watch_user()
                     self._tick()
             except Exception as e:                       # never let a bug click on: stop and report
+                self._trace("error", trace=traceback.format_exc())
                 self._set(False, f"自動打牌錯誤，已停止：{type(e).__name__}: {e}")
             self._stop.wait(0.05)
 
@@ -502,25 +529,27 @@ class AutoPlayer(threading.Thread):
             return
         n = r.n_actions
         if self._buttons_since is None or self._buttons_since[0] != n:
-            self._buttons_since = (n, now)
+            self._buttons_since, self._button_tries = (n, now), 0
             return
         name = next((b for b in ("和", "自摸") if b in buttons), "跳過")
         # after riichi a win is always taken: nothing to wait for. Otherwise Mortal may still answer (it can decline)
         sure = name != "跳過" and r.state.riichi[0]
-        if (not sure and now - self._buttons_since[1] < BUTTON_WAIT_S) or self._tries[("btn", n)] >= 2:
+        if (not sure and now - self._buttons_since[1] < BUTTON_WAIT_S) or self._button_tries >= 2:
             return
-        if ("btn", n) not in self._bundled:
-            self._bundled.add(("btn", n))
+        if self._button_tries == 0:
             self._bundle("buttons_unanswered", r, None, buttons)
         x, y, _ = buttons[name]
-        if self._click(x, y):
-            self._tries[("btn", n)] += 1
+        if self._click(x, y, f"{name}（沒有答案）"):
+            self._button_tries += 1
             t0 = time.time()                             # the cursor stays until the game took it, see _execute
             while time.time() - t0 < VERIFY_S and not self._stop.is_set():
                 cur = self.pipe.latest()
                 if cur.frame is not None and not find_buttons(cur.frame):
+                    self._trace("taken", what=name, after=round(time.time() - t0, 2))
                     break
                 time.sleep(0.03)
+            else:
+                self._trace("no_effect", what=name)
             self._park()
             self.stats[("win" if name != "跳過" else "pass") +
                        ":unanswered"] += 1
@@ -536,7 +565,7 @@ class AutoPlayer(threading.Thread):
         gx, gy, gw, gh = self.pipe.game_rect
         return int(gx + x * gw / 1128), int(gy + y * gh / 634)
 
-    def _click(self, x: float, y: float) -> bool:
+    def _click(self, x: float, y: float, what: str = "") -> bool:
         hwnd = getattr(self.pipe.capture, "_hwnd", None)
         if not self.pipe.game_rect or not hwnd:
             return False
@@ -555,6 +584,7 @@ class AutoPlayer(threading.Thread):
         if self._covered:
             self._covered = False
             self.on_status("自動打牌：繼續")
+        self._trace("click", x=round(x), y=round(y), what=what, takeover=self._takeover)
         self.mouse.click(sx, sy)
         self._seen = (sx, sy)
         return True
@@ -584,7 +614,12 @@ class AutoPlayer(threading.Thread):
         if not ways:
             return False
         hit = max((w for w in ways if w[0] == p.choose), key=lambda w: w[1], default=None)
-        if hit is None or not self._click(hit[2], hit[3]):
+        if hit is None:
+            if ("choice", p.key) not in self._bundled:
+                self._bundled.add(("choice", p.key))
+                self._bundle("choice_not_found", r, p, {}, extra={"offered": ways})
+            return True
+        if not self._click(hit[2], hit[3], f"選擇吃碰 {p.text}"):
             return True
         t0 = time.time()
         while call_choices(self.pipe.latest()) and time.time() - t0 < VERIFY_S and not self._stop.is_set():
@@ -614,7 +649,7 @@ class AutoPlayer(threading.Thread):
                     self._done.add(p.key)
                     return
                 x, y = (t.xyxy[0] + t.xyxy[2]) / 2, (t.xyxy[1] + t.xyxy[3]) / 2
-            if not self._click(x, y):
+            if not self._click(x, y, f"{p.text}：{step[1] if step[0] == 'button' else tile_label(step[1])}"):
                 return
             clicked.append((step, round(x), round(y)))
         # A button takes the click where the cursor is when the game handles the release: moved away at once, the click
@@ -636,7 +671,9 @@ class AutoPlayer(threading.Thread):
             self._done.add(p.key)
             self.stats[f"{p.kind}:{p.text.split()[0]}"] += 1
             self.log.append({"t": time.time(), "plan": p.text, "clicks": clicked, "try": self._tries[p.key]})
+            self._trace("taken", what=p.text, after=round(time.time() - t0, 2))
             return
+        self._trace("no_effect", what=p.text)
         if self._tries[p.key] >= 2:                      # retried once already
             self._bundle("no_effect", self.pipe.latest(), p,
                          find_buttons(self.pipe.latest().frame), clicked)
@@ -645,10 +682,11 @@ class AutoPlayer(threading.Thread):
     # ── feedback ──
     def _bundle(self, reason: str, r, p: Optional[Plan], buttons: dict, clicked=None, extra: Optional[dict] = None):
         self.stats["bundle:" + reason] += 1
-        if self.out is None:
+        out = self.out
+        if out is None:
             return
         n = sum(v for k, v in self.stats.items() if k.startswith("bundle:"))
-        stem = self.out / f"{n:03d}_{reason}"
+        stem = out / f"{n:03d}_{reason}"
         if r.frame is not None:
             cv2.imencode(".png", r.frame)[1].tofile(
                 str(stem.with_suffix(".png")))
@@ -672,7 +710,9 @@ class AutoPlayer(threading.Thread):
         }
         stem.with_suffix(".json").write_text(json.dumps(info, ensure_ascii=False, indent=1, default=str),
                                              encoding="utf-8")
-        self.on_status(f"自動打牌：已存除錯資料 {stem.name}")
+        self._trace("picture", file=stem.name + ".png")
+        if self.debug:
+            self.on_status(f"自動打牌：已存除錯資料 {stem.name}")
 
     def _write_summary(self):
         if self.out is None:

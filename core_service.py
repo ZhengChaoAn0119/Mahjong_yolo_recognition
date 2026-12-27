@@ -46,8 +46,9 @@ def auto_msg(on: bool, text: str) -> dict:
 
 
 class Service:
-    def __init__(self, pipe, auto, send, suggest: bool = False, can_auto: bool = True):
+    def __init__(self, pipe, auto, send, suggest: bool = False, can_auto: bool = True, rec=None):
         self.pipe, self.auto, self.send, self.suggest, self.can_auto = pipe, auto, send, suggest, can_auto
+        self.rec = rec                                   # src/game_recorder.py, the developer's recording
         self.done = threading.Event()
         self._last = None
 
@@ -91,7 +92,11 @@ class Service:
 
     def publish(self):
         from src.view import view
-        v = view(self.pipe.latest(), self.auto, self.suggest)
+        r = self.pipe.latest()
+        v = view(r, self.auto, self.suggest)
+        if self.rec is not None:
+            self.rec.update(r)
+            v["rec"] = self.rec.on
         if v != self._last:
             self._last = v
             self.send(v)
@@ -99,6 +104,8 @@ class Service:
     def close(self):
         self.auto.enabled = False
         self.auto.stop()
+        if self.rec is not None:                         # before the pipeline: it closes the advisor's log
+            self.rec.close()
         self.pipe.stop()
         for a in self.pipe.advisors:
             getattr(a, "close", lambda: None)()
@@ -125,6 +132,7 @@ def main():
     try:
         from src.advisors import DiscardNetAdvisor
         from src.autoplay import AutoPlayer
+        from src.game_recorder import GameRecorder, wanted
         from src.mortal_advisor import MortalAdvisor
         from src.table_pipeline import TablePipeline
         advisor = MortalAdvisor("cpu")
@@ -138,7 +146,8 @@ def main():
         os._exit(1)
     auto = AutoPlayer(pipe, debug=False,
                       on_status=lambda s: send(auto_msg(auto.enabled, s)))
-    service = Service(pipe, auto, send, can_auto=advisor.name == "Mortal")
+    service = Service(pipe, auto, send, can_auto=advisor.name == "Mortal",
+                      rec=GameRecorder(pipe, auto) if wanted() else None)
     pipe.start()
     auto.start()
     # auto-play follows Mortal only: without it the switch would silently do nothing

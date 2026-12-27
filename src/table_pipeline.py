@@ -381,10 +381,10 @@ class TablePipeline:
                 self._advice = new
 
     # ── data collection ──────────────────────────────────────────────────────
-    def start_recording(self, fps: float = 10.0):
-        from .recorder import Recorder
+    def start_recording(self, fps: float = 10.0, out_dir: Optional[Path] = None):
+        from .recorder import REC_DIR, Recorder
         if self.recorder is None:
-            self.recorder = Recorder(fps)
+            self.recorder = Recorder(fps, out_dir or REC_DIR)
         return self.recorder.path
 
     def stop_recording(self) -> Optional[Path]:
