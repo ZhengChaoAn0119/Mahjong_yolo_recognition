@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>麻將助手</title>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header data-tauri-drag-region>
+      <span id="link"></span>
+      <button id="shrink" aria-label="縮成膠囊" title="縮成膠囊（F9）"></button>
+      <button id="min" aria-label="最小化" title="最小化"></button>
+      <button id="close" aria-label="關閉" title="關閉"></button>
+    </header>
+    <main data-tauri-drag-region>
+      <div id="art" data-tauri-drag-region></div>
+      <div id="words" data-tauri-drag-region aria-live="polite">
+        <h1 data-tauri-drag-region></h1>
+        <p data-tauri-drag-region></p>
+      </div>
+      <div id="alts"></div>
+    </main>
+    <div id="hand" aria-label="我的手牌"></div>
+    <footer>
+      <div id="modes" role="radiogroup" aria-label="模式"></div>
+      <p id="about"></p>
+    </footer>
+    <button id="stop"></button>
+    <button id="grow" aria-label="展開視窗" title="展開視窗（F9）"></button>
+  </body>
+</html>

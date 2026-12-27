@@ -1,0 +1,13 @@
+<!doctype html><!-- development only: every state of the UI side by side (npm run dev, then /dev.html?p=0) -->
+<meta charset="utf-8" /><title>states</title>
+<style>body{margin:8px;background:#5b6570;display:flex;flex-wrap:wrap;gap:12px}iframe{border:0;border-radius:8px}</style>
+<body><script>
+  const all = "discard tsumogiri riichi pon chi kan ron pass tsumo wait called reached idle missing sanma problem auto autowait autowin off ranked starting gone".split(" ");
+  const p = new URLSearchParams(location.search).get("p"), small = p === "c";
+  for (const s of small ? all : all.slice(p * 6, p * 6 + 6)) {
+    const f = document.createElement("iframe");
+    f.src = `/?s=${s}${small ? "&compact" : ""}`;
+    [f.width, f.height] = small ? [320, 72] : [380, 600];
+    document.body.append(f);
+  }
+</script>
