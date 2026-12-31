@@ -28,7 +28,8 @@ import numpy as np
 
 from .advice_log import AdviceLog
 from .advisors import Advice, GameContext
-from .table_parser import TableSnapshot, mark_aka, parse
+from .autoplay import find_buttons, offered
+from .table_parser import TableSnapshot, dora_face_down, mark_aka, parse
 from .table_tracker import PHASE_TABLE, GameEvent, TableState, TableTracker
 from .tile_codec import SANMA_MODEL_CIDS
 
@@ -301,6 +302,8 @@ class TablePipeline:
                     dets = self.detector.detect(frame)
                     snap = parse(dets, frame.shape[1], frame.shape[0], sanma=self.sanma)
                     mark_aka(snap, frame)
+                    if len(snap.dora) == 1 and dora_face_down(frame):
+                        snap.dora = []                       # still being dealt: the back reads as some tile
                 else:
                     dets, snap = [], TableSnapshot()
                 t2 = time.perf_counter()
@@ -312,6 +315,8 @@ class TablePipeline:
                     self.tracker.observe_info(self.info_reader.reading if info is not None else None)
                     changed = self.tracker.update(snap, now, scene=scene)
                     changed |= self._watch_hands(frame, now, scene)
+                    if scene == "play" and not self.tracker.state.my_turn and offered(frame):
+                        self.tracker.observe_offer(find_buttons(frame), snap)
                     changed |= self._apply_info(info)
                     if changed:
                         self._auto_mode(self.tracker.state)

@@ -75,6 +75,7 @@ def view(r, auto=None, suggest: bool = True) -> dict:
         "hand": [tile(t.tid, t.aka) for t in st.hand] if playing else [],
         "drawn": tile(st.drawn.tid, st.drawn.aka) if playing and st.drawn is not None else None,
         "pick": pick(r) if suggest else None, "problem": problem,
+        "guard": bool(getattr(auto, "guard", True)),
         "suggest": suggest, "auto": bool(auto is not None and auto.enabled),
         "auto_next": bool(auto is not None and auto.enabled and plan(r)[0] is not None),
     }

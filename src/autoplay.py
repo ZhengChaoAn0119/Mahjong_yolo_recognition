@@ -53,6 +53,8 @@ TAKEOVER_S = 3.0
 # after a click the cursor rests here (table centre): a hovered hand
 PARK = (564, 300)
 # tile is raised by the game and would disturb the hand reading
+LIFT_PX = 12                           # a hand tile under the cursor rises ~28 px
+LIFT_WAIT_S = 2.0                      # limit only: click anyway if the rise is never seen
 GLIDE_S = 0.15                         # cursor travel time to a target
 
 CALL_BUTTON = {"吃": "吃", "碰": "碰", "槓": "槓", "榮和": "和", "跳過": "跳過"}
@@ -77,6 +79,8 @@ def templates() -> dict:
         _TEMPLATES = {p.stem[4:]: _read(p) for p in ASSETS.glob("btn_*.png")}
         _TEMPLATES["__ranked__"] = _read(ASSETS / "room_ranked.png")
         _TEMPLATES["__friend__"] = _read(ASSETS / "room_friend.png")
+        for name in ("title", "again", "ok", "dialog"):
+            _TEMPLATES[f"__end_{name}__"] = _read(ASSETS / f"end_{name}.png")
     return _TEMPLATES
 
 
@@ -97,6 +101,12 @@ def find_buttons(frame: np.ndarray) -> dict:
     return out
 
 
+def offered(frame: np.ndarray) -> bool:
+    """Are there buttons at all? 跳過 is always the last one, in its place (1 ms; find_buttons takes 30)."""
+    y1, y2, _, _ = BTN_BAND
+    return float(cv2.matchTemplate(frame[y1:y2, 660:860], templates()["跳過"], cv2.TM_CCOEFF_NORMED).max()) >= BTN_MIN
+
+
 def unknown_slot(buttons: dict) -> Optional[Tuple[float, float]]:
     """The first button slot left of 跳過 that no known button fills: where an unnamed button sits."""
     if "跳過" not in buttons:
@@ -109,6 +119,57 @@ def unknown_slot(buttons: dict) -> Optional[Tuple[float, float]]:
         if all(abs(x - b[0]) > BTN_STEP / 3 for n, b in buttons.items() if n != "跳過"):
             return x, sy
     return None
+
+
+# After the last hand: a row of screens under the title 終局, each with 確認; the last one of a ranked game also has
+# 再來一場, and both appear in the same frame. Measured on 38 recordings: title >= 0.96 on all of them, <= 0.68
+# elsewhere; 再來一場 >= 0.95 / <= 0.37.
+END_TITLE_BOX = (25, 85, 480, 640)
+END_BTN_BAND = (545, 615, 780, 1100)
+AGAIN, OK = "再來一場", "確認"
+END_COLOUR = {AGAIN: (858, (100, 100, 80), (125, 255, 255)), OK: (1023, (15, 80, 150), (35, 255, 255))}   # x, HSV
+END_BLANK = (700, 600)                                   # nothing to press here: skips a reward that waits for a click
+
+
+def _band_match(frame: np.ndarray, box: tuple, name: str) -> Tuple[float, float, float]:
+    y1, y2, x1, x2 = box
+    t = templates()[name]
+    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(frame[y1:y2, x1:x2], t, cv2.TM_CCOEFF_NORMED))
+    return float(score), x1 + x + t.shape[1] / 2, y1 + y + t.shape[0] / 2
+
+
+def end_screen(frame: np.ndarray) -> bool:
+    return _band_match(frame, END_TITLE_BOX, "__end_title__")[0] >= 0.85
+
+
+def end_button_shown(frame: np.ndarray, name: str) -> bool:
+    """By its colour, so also while the cursor lies on it or it is pressed (the text match drops then)."""
+    x, lo, hi = END_COLOUR[name]
+    hsv = cv2.cvtColor(frame[566:594, x - 55:x + 55], cv2.COLOR_BGR2HSV)
+    return float((cv2.inRange(hsv, lo, hi) > 0).mean()) > 0.4
+
+
+def end_button(frame: np.ndarray) -> Optional[Tuple[str, float, float]]:
+    """The button to press on an end screen: 再來一場 where there is one, else 確認."""
+    score, x, y = _band_match(frame, END_BTN_BAND, "__end_again__")
+    if score >= 0.85:
+        return AGAIN, x, y
+    score, x, y = _band_match(frame, END_BTN_BAND, "__end_ok__")
+    if score >= 0.75 and not end_button_shown(frame, AGAIN):       # 確認 beside 再來一場 would leave to the lobby
+        return OK, x, y
+    return None
+
+
+# 再來一場 asks once more: 「要再進行一場 … 的匹配對局嗎？」 確認 / 取消. Its title: 1.0, elsewhere <= 0.25.
+DIALOG_BOX = (115, 175, 480, 650)
+DIALOG_OK = (458, 464)
+
+
+def again_dialog(frame: np.ndarray) -> bool:
+    x, y = DIALOG_OK
+    hsv = cv2.cvtColor(frame[y - 14:y + 14, x - 55:x + 55], cv2.COLOR_BGR2HSV)
+    gold = float((cv2.inRange(hsv, *END_COLOUR[OK][1:]) > 0).mean())
+    return gold > 0.4 and _band_match(frame, DIALOG_BOX, "__end_dialog__")[0] >= 0.85
 
 
 def _room_score(frame: np.ndarray, name: str) -> float:
@@ -149,6 +210,34 @@ def ready_to_act(r) -> bool:
     def tiles(x):
         return sorted(t.tid for t in list(x.hand) + ([x.drawn] if x.drawn is not None else []))
     return tiles(r.snap) == tiles(r.state)
+
+
+def hand_sorted(r) -> bool:
+    """My first turn as the dealer: the tiles are still flying to their places, a click would hit another tile
+    (live 20261228 19:28: meant 西, hit 赤5筒). In place = in the game's order. 理 (auto sort) off: no order to wait for."""
+    if r.state.ponds[0] or r.state.melds[0]:
+        return True
+    lamp = cv2.cvtColor(r.frame[308:336, 12:36], cv2.COLOR_BGR2HSV)
+    if cv2.inRange(lamp, (40, 100, 100), (80, 255, 255)).mean() / 255 < 0.2:
+        return True
+    ids = [t.tid for t in sorted(r.snap.hand, key=lambda t: t.cx)]
+    if r.snap.drawn is None:
+        ids = ids[:-1]
+    return ids == sorted(ids)
+
+
+def dealer_opening(r) -> bool:
+    """Nothing has been discarded or called yet: the dealer's first discard, right after the deal."""
+    return r.state is not None and not any(r.state.ponds) and not any(r.state.melds)
+
+
+def tile_lifted(r, x: float) -> bool:
+    """The game raises the hand tile under the cursor (at x): it is taking input."""
+    if r.snap is None or len(r.snap.hand) < 3:
+        return False
+    t = min(list(r.snap.hand) + ([r.snap.drawn] if r.snap.drawn is not None else []), key=lambda t: abs(t.cx - x))
+    row = float(np.median([x.xyxy[1] for x in r.snap.hand]))
+    return row - t.xyxy[1] > LIFT_PX
 
 
 def at_table(r) -> bool:
@@ -254,6 +343,10 @@ def effect_seen(p: Plan, r, buttons: dict) -> bool:
     st = r.state
     if st is None:
         return False
+    if p.steps[-1][0] == "tile":
+        # only my own discard ends my turn: another seat's discard logged late also changes the count, and the hand
+        # was then decided and clicked a second time (live 20261229 18:31:06: 6筒, then 2筒)
+        return not st.my_turn
     if r.n_actions != p.key[1]:
         return True
     if p.kind == "call":
@@ -319,6 +412,11 @@ class AutoPlayer(threading.Thread):
         self.enabled = False
         # room guard: on = friend rooms only; off = any table. No UI switch on purpose, see room_guard()
         self.guard = room_guard() if guard is None else guard
+        self.again = dev_setting("play_again") is True   # developer: after a game press 確認 ... 再來一場
+        self.next_game = False                           # 再來一場 was pressed, no table yet
+        self._played = False                             # auto-play clicked in this game: only then its end is ours
+        self._end_tries = 0
+        self._end_since: Optional[float] = None
         self.debug = debug                               # keep screenshots / logs of what went wrong (developer)
         # a friend room was seen since F6 (only for the status text: every click checks its own frame)
         self._room_ok = False
@@ -406,6 +504,7 @@ class AutoPlayer(threading.Thread):
         self.enabled = on
         self.status = text
         if not on:
+            self.next_game = False
             self._write_summary()
         self.on_status(text)
 
@@ -439,8 +538,16 @@ class AutoPlayer(threading.Thread):
         r = self.pipe.latest()
         if r.frame is None:                              # no capture yet: find_buttons needs a frame
             return
+        if self.again and self._played and end_screen(r.frame):
+            self._after_game(r)
+            return
+        if self.again and self.next_game and again_dialog(r.frame):      # only the one our own 再來一場 opened
+            if self._press("再來一場的確認", *DIALOG_OK, again_dialog):
+                self.on_status("自動打牌：配對中，等待下一桌")
+            return
         if not at_table(r):
             return
+        self.next_game, self._end_tries, self._end_since = False, 0, None
         # every frame, not once per F6: the next table may be another room
         if self.guard and ranked_room(r.frame):
             self._room_ok = False
@@ -473,6 +580,8 @@ class AutoPlayer(threading.Thread):
             return
         first = self._first.setdefault(p.key, now)
         if not ready_to_act(r):
+            return
+        if p.steps[-1][0] == "tile" and not hand_sorted(r):
             return
         buttons = find_buttons(r.frame)
         # None: go; "": wait quietly; else wait, then bundle
@@ -536,7 +645,8 @@ class AutoPlayer(threading.Thread):
         sure = name != "跳過" and r.state.riichi[0]
         if (not sure and now - self._buttons_since[1] < BUTTON_WAIT_S) or self._button_tries >= 2:
             return
-        if self._button_tries == 0:
+        if self._button_tries == 0 and ("unanswered", self._buttons_since) not in self._bundled:
+            self._bundled.add(("unanswered", self._buttons_since))
             self._bundle("buttons_unanswered", r, None, buttons)
         x, y, _ = buttons[name]
         if self._click(x, y, f"{name}（沒有答案）"):
@@ -565,7 +675,8 @@ class AutoPlayer(threading.Thread):
         gx, gy, gw, gh = self.pipe.game_rect
         return int(gx + x * gw / 1128), int(gy + y * gh / 634)
 
-    def _click(self, x: float, y: float, what: str = "") -> bool:
+    def _click(self, x: float, y: float, what: str = "", live: Optional[Callable[[], bool]] = None) -> bool:
+        """`live`: hover first and click only once this holds (the game shows that it takes input)."""
         hwnd = getattr(self.pipe.capture, "_hwnd", None)
         if not self.pipe.game_rect or not hwnd:
             return False
@@ -584,6 +695,16 @@ class AutoPlayer(threading.Thread):
         if self._covered:
             self._covered = False
             self.on_status("自動打牌：繼續")
+        if live is not None:
+            self.mouse.glide(sx, sy)
+            self._seen = (sx, sy)
+            t0 = time.time()
+            while not live() and time.time() - t0 < LIFT_WAIT_S and not self._stop.is_set():
+                self._watch_user()
+                if self.user_busy() and not self._takeover:
+                    return False
+                time.sleep(0.03)
+            self._trace("live", what=what, after=round(time.time() - t0, 2))
         self._trace("click", x=round(x), y=round(y), what=what, takeover=self._takeover)
         self.mouse.click(sx, sy)
         self._seen = (sx, sy)
@@ -627,6 +748,47 @@ class AutoPlayer(threading.Thread):
         self._park()
         return True
 
+    def _after_game(self, r):
+        """On the end screens: 確認 until 再來一場 shows, then that."""
+        b = end_button(r.frame)
+        now = time.time()
+        if b is None:
+            if self._end_since is None:
+                self._end_since = now
+            # a reward may wait for a click anywhere; on an animation the same click does no harm
+            elif now - self._end_since >= BUTTON_WAIT_S and not any(end_button_shown(r.frame, n) for n in (AGAIN, OK)) \
+                    and self._click(*END_BLANK, "終局：空白處"):
+                self._end_since = None
+                self._park()
+            return
+        self._end_since = None
+        name, x, y = b
+        if not self._press(name, x, y, lambda f: end_button_shown(f, name)):
+            return
+        if name == AGAIN:
+            self._played, self.next_game = False, True
+            self.on_status("自動打牌：再來一場，等待下一桌")
+
+    def _press(self, name: str, x: float, y: float, shown: Callable[[np.ndarray], bool]) -> bool:
+        """Click a button after the game; the cursor stays until it is gone. Given up after three tries."""
+        if self._end_tries >= 3 or not self._click(x, y, f"終局：{name}"):
+            return False
+        t0, gone = time.time(), False
+        while not gone and time.time() - t0 < VERIFY_S and not self._stop.is_set():
+            time.sleep(0.03)
+            cur = self.pipe.latest()
+            gone = cur.frame is not None and not shown(cur.frame)
+        self._park()
+        if not gone:
+            self._end_tries += 1
+            self._trace("no_effect", what=name)
+            if self._end_tries == 3:
+                self._bundle("end_button", self.pipe.latest(), None, {})
+            return False
+        self._end_tries = 0
+        self._trace("taken", what=name, after=round(time.time() - t0, 2))
+        return True
+
     def _execute(self, p: Plan, r, at: Optional[Tuple[float, float]] = None):
         self._tries[p.key] += 1
         clicked = []
@@ -649,23 +811,31 @@ class AutoPlayer(threading.Thread):
                     self._done.add(p.key)
                     return
                 x, y = (t.xyxy[0] + t.xyxy[2]) / 2, (t.xyxy[1] + t.xyxy[3]) / 2
-            if not self._click(x, y, f"{p.text}：{step[1] if step[0] == 'button' else tile_label(step[1])}"):
+            # right after the deal the game ignores clicks for a moment although the hand and the timer are shown
+            # (live 20261228-29: 8 dealer openings lost their first click; the tile rose only after it)
+            live = None
+            if step[0] == "tile" and dealer_opening(cur):
+                live = lambda x=x: tile_lifted(self.pipe.latest(), x)
+            if not self._click(x, y, f"{p.text}：{step[1] if step[0] == 'button' else tile_label(step[1])}", live):
                 return
+            self._played = True
             clicked.append((step, round(x), round(y)))
         # A button takes the click where the cursor is when the game handles the release: moved away at once, the click
-        # is lost (live 2026-12-27: every 跳過, both tries). So the cursor stays until the buttons are gone.
-        on_button = p.steps[-1][0] == "button"
-        if not on_button:
-            self._park()
-        moved_on = False
+        # is lost (live 2026-12-27: every 跳過, both tries). So the cursor stays until the buttons are gone, or the tile
+        # has left my hand (live 2026-12-28: 2 of 102 discards were lost).
+        parked = moved_on = False
+        n_before = self._hand_count(cur) if p.steps[-1][0] == "tile" else 0
         t0 = time.time()
         while time.time() - t0 < VERIFY_S and not self._stop.is_set():
             cur = self.pipe.latest()
             moved_on = effect_seen(p, cur, find_buttons(cur.frame) if cur.frame is not None else {})
             if moved_on:
                 break
+            if n_before and not parked and 0 < self._hand_count(cur) < n_before:
+                self._park()
+                parked = True
             time.sleep(0.03)
-        if on_button:
+        if not parked:
             self._park()
         if moved_on:
             self._done.add(p.key)
@@ -678,6 +848,10 @@ class AutoPlayer(threading.Thread):
             self._bundle("no_effect", self.pipe.latest(), p,
                          find_buttons(self.pipe.latest().frame), clicked)
             self._done.add(p.key)
+
+    @staticmethod
+    def _hand_count(r) -> int:
+        return 0 if r.snap is None else len(r.snap.hand) + (r.snap.drawn is not None)
 
     # ── feedback ──
     def _bundle(self, reason: str, r, p: Optional[Plan], buttons: dict, clicked=None, extra: Optional[dict] = None):

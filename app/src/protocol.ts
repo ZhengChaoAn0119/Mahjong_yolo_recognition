@@ -25,6 +25,8 @@ export interface View {
   suggest: boolean;
   auto: boolean;
   auto_next: boolean;
+  /** auto-play is limited to friend rooms; false only by the developer's file */
+  guard?: boolean;
   /** the developer's recording is running (dev_settings.json), never in the packaged app */
   rec?: boolean;
 }

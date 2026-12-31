@@ -88,14 +88,15 @@ export function screen(s: State): Screen {
   if (s.core === "gone") return say("助手停止了", "重新啟動就能繼續", { hand: [], drawn: null });
   if (s.core === "starting" || !v) return say("正在準備", "第一次開啟會久一點", { hand: [], drawn: null });
   base.link = v.game === "missing" ? "未連上遊戲" : v.sanma && v.playing ? "三人麻將" : v.room === "friend" ? "友人房" : v.room === "ranked" ? "段位場" : "已連上遊戲";
+  if (v.guard === false) base.link += "・防護關閉";
   if (v.rec) base.link += "・錄影中";
   if (v.game === "missing") return say("請打開雀魂", "找到遊戲視窗就會自動連上");
   if (v.sanma && v.playing) return say("暫不支援三人麻將", "四人麻將才有建議和自動打牌");
   if (s.why && (m !== "auto" ? !v.pick : s.why === "covered")) return say(...WHY[s.why]);
-  if (!v.playing) return say("等牌局開始", m === "auto" ? "進入友人房後會自己打" : m === "off" ? "先在下面選一個模式" : "輪到你時，這裡會顯示該打哪張");
+  if (!v.playing) return say("等牌局開始", m === "auto" ? (v.guard === false ? "進入牌桌後會自己打" : "進入友人房後會自己打") : m === "off" ? "先在下面選一個模式" : "輪到你時，這裡會顯示該打哪張");
   if (m === "off") return say("沒有開啟建議", "在下面選一個模式");
   if (v.problem) return say("這一手看不清楚", "移開擋住遊戲的視窗，或把遊戲放大");
-  if (m === "auto" && v.room !== "friend" && !v.pick) return say("還不能自動打", "只在友人房對電腦時使用");
+  if (m === "auto" && v.guard !== false && v.room !== "friend" && !v.pick) return say("還不能自動打", "只在友人房對電腦時使用");
   if (v.pick) return { ...base, ...answer(v.pick, v) };
   if (v.riichi) return say("立直中", "摸到什麼就打什麼，等著和牌");
   return v.my_turn ? say("想一下", "正在算這一手") : say("等別人打牌", m === "auto" ? "輪到你時會自己打" : "輪到你時會馬上告訴你");

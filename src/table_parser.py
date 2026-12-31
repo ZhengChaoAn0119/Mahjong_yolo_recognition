@@ -456,6 +456,20 @@ def red_ink(frame: np.ndarray, xyxy, margin: float = 0.12) -> float:
     return float(red.sum()) / max(int(ink.sum()), 1)
 
 
+def dora_face_down(frame) -> bool:
+    """The first of the five indicator slots looks like the fifth: a back, whatever its skin."""
+    import cv2
+    a, b = frame[28:74, 17:49], frame[24:78, 143:187]
+    _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED))
+    if score <= 0.8:
+        return False
+    # the outline of a 白 matches a back too (live 20261230 19:47: that whole deal was taken for "still being dealt"),
+    # its colour does not. Relative to the brightness, for a dimmed screen: a back 2-5 %, a 白 9 %
+    inner = (slice(6, -6), slice(5, -5))
+    back = b[y:y + a.shape[0], x:x + a.shape[1]][inner]
+    return float(cv2.absdiff(a[inner], back).mean()) < 0.07 * float(back.mean())
+
+
 def mark_aka(snap: "TableSnapshot", frame: np.ndarray, sx: float = 1.0, sy: float = 1.0):
     """The detector works on grayscale (style-robust), where a red five looks like any five.
     Colour decides it: Majsoul's red fives are drawn entirely in red."""

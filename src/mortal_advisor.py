@@ -21,6 +21,7 @@ import json
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import List, Optional
 
@@ -69,7 +70,9 @@ def _build(actions: List[dict], hand, drawn, dora, ctx: GameContext, use_draws: 
     extra: List[int] = []                    # tiles my opening hand must have held
     minus: List[int] = []                    # my draws still in my hand (not part of the opening hand)
     last_dahai = None                        # (seat, tid)
-    riichi_done = set()
+    # a hand with an open set cannot riichi (rule): such a riichi is a misread, and libriichi aborts on it
+    riichi_done = {a["seat"] for a in actions if a.get("type") == "call" and a.get("kind") != "暗槓"}
+    riichi_next = set()                      # the riichi was logged just before its own discard
     n_dora = 1
 
     def draw(s, tid):
@@ -81,7 +84,7 @@ def _build(actions: List[dict], hand, drawn, dora, ctx: GameContext, use_draws: 
             body.append({"type": "dora", "dora_marker": _p(dora[n_dora].tid, getattr(dora[n_dora], "aka", False))})
             n_dora += 1
 
-    for a in actions:
+    for k, a in enumerate(actions):
         typ, s = a.get("type"), a.get("seat")
         if typ == "discard":
             tid = a["tile"]
@@ -99,16 +102,24 @@ def _build(actions: List[dict], hand, drawn, dora, ctx: GameContext, use_draws: 
                 tg = False
                 if s == 0:
                     extra.append(tid)
-            if a.get("riichi") and s not in riichi_done:
+            reach = s not in riichi_done and (a.get("riichi") or s in riichi_next)
+            if reach:
                 body.append({"type": "reach", "actor": s})
             body.append({"type": "dahai", "actor": s, "pai": _p(tid), "tsumogiri": tg})
-            if a.get("riichi") and s not in riichi_done:
+            if reach:
                 body.append({"type": "reach_accepted", "actor": s})
                 riichi_done.add(s)
             need_draw[s] = True
             last_dahai = (s, tid)
         elif typ == "riichi" and s not in riichi_done:
-            # seen from the score / sticks only: the riichi tile was this seat's last discard
+            # seen from the score / sticks only: the riichi tile was this seat's last discard, unless it is this
+            # seat's turn (上家 discarded last): then the 1000 points were read before the tile that is about to
+            # lie down (live 20261228 19:38: the win after it had no answer)
+            if last_dahai is not None and last_dahai[0] == (s + 3) % 4:
+                then = next((b["seat"] for b in actions[k + 1:] if b.get("type") == "discard"), s)
+                if then == s:
+                    riichi_next.add(s)
+                    continue
             for i in range(len(body) - 1, -1, -1):
                 if body[i]["type"] == "dahai" and body[i]["actor"] == s:
                     body.insert(i + 1, {"type": "reach_accepted", "actor": s})
@@ -414,6 +425,12 @@ def decide_call(events: List[dict], hand_pai: List[str]) -> Optional[dict]:
     return out
 
 
+def os_abort():
+    """For the tests: the worker dies the way libriichi makes it die."""
+    import os
+    os.abort()
+
+
 def _warm() -> bool:
     return _ENGINE is not None
 
@@ -433,14 +450,28 @@ class MortalAdvisor:
             self.status = "缺 third_party/Mortal-S42（或尚未 build_runtime.py）"
             return
         try:
-            self._pool = ProcessPoolExecutor(max_workers=1, initializer=_worker_init, initargs=(device,))
-            if not self._pool.submit(_warm).result(timeout=120):
-                raise RuntimeError("engine not loaded")
+            self._device = device
+            self._start()
             self.available = True
             self.status = "Mortal-S42（四麻）"
         except Exception as e:
             self.status = f"載入失敗：{e}"
             self.close()
+
+    def _start(self):
+        self._pool = ProcessPoolExecutor(max_workers=1, initializer=_worker_init, initargs=(self._device,))
+        if not self._pool.submit(_warm).result(timeout=120):
+            raise RuntimeError("engine not loaded")
+
+    def _ask(self, fn, *args):
+        """One question to the worker. libriichi can abort its whole process on a stream it finds illegal; the pool is
+        unusable from then on (live 20261228: no advice for a game and a half), so a new worker is started."""
+        try:
+            return self._pool.submit(fn, *args).result(timeout=10)
+        except BrokenProcessPool:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._start()
+            raise RuntimeError("AI 重新啟動") from None
 
     def close(self):
         if self._pool is not None:
@@ -466,7 +497,7 @@ class MortalAdvisor:
         if events is None:
             return Advice(self.name, [], "牌譜重建失敗（漏看了牌？）", 0.0, state.version)
         try:
-            d = self._pool.submit(decide, events).result(timeout=10)
+            d = self._ask(decide, events)
         except Exception as e:
             return Advice(self.name, [], f"錯誤：{str(e).splitlines()[0][:80]}", 0.0, state.version)
         if d is None:
@@ -522,7 +553,7 @@ class MortalAdvisor:
             events.pop()                     # the decision belongs to the discard / kakan itself
         hand_pai = [_p(t.tid, getattr(t, "aka", False)) for t in state.hand]
         try:
-            d = self._pool.submit(decide_call, events, hand_pai).result(timeout=10)
+            d = self._ask(decide_call, events, hand_pai)
         except Exception as e:
             return Advice(self.name, [], f"錯誤：{str(e).splitlines()[0][:80]}", 0.0, state.version)
         if d is None:                        # nothing legal to answer with

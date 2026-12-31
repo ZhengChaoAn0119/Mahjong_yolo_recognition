@@ -271,6 +271,7 @@ class TableTracker:
         self._open_call: set = set()           # seats that pon/chi'd and have not discarded yet
         self._riichi_seats: set = set()        # seats whose riichi was logged this kyoku
         self._paid: set = set()                # seats seen paying their 1000 points this kyoku
+        self._not_riichi: set = set()          # (seat, pond index) that looked sideways but was never paid
         self._sideways: list = [None] * 4      # (pond index, tile) read sideways on the last frame that added up
         self._now = 0.0
         self.dealer: Optional[int] = None      # relative seat of 親, from the game flow (see _set_dealer)
@@ -1032,8 +1033,11 @@ class TableTracker:
             if first:
                 return
             if len(new_seq) == len(old_seq) + 1 and new_seq[:-1] == old_seq:
-                if self._evidence and s in self._riichi_seats and s not in self._paid and self._info.get("scores"):
-                    self._withdraw_riichi(s, now)
+                if self._evidence and self._info.get("scores"):
+                    # whoever discards now: a riichi before it that stood would be paid. (If the score is read late,
+                    # the payment itself logs the riichi again.)
+                    for q in self._riichi_seats - self._paid:
+                        self._withdraw_riichi(q, now)
                 riichi = riichi_idx == len(new_seq) - 1 and not self._evidence      # see _see_riichi
                 tsumogiri = None                                # None = not seen (e.g. hidden by the arm)
                 drawn = self._my_drawn if s == 0 else None      # my draw of this turn (Mortal's rebuild)
@@ -1539,6 +1543,8 @@ class TableTracker:
         """Game rule: a riichi that stands is paid before anyone draws again. The seat discards once more and its
         1000 points were never paid: the tile only looked sideways."""
         self._riichi_seats.discard(s)
+        if self._sideways[s] is not None:
+            self._not_riichi.add((s, self._sideways[s][0]))
         self.state.riichi[s] = False
         for a in self.actions:
             if a["type"] == "discard" and a["seat"] == s:
@@ -1558,7 +1564,7 @@ class TableTracker:
             pond, i = snap.ponds[s], snap.riichi_tile[s]
             key = None if i is None or i != len(pond) - 1 else (i, pond[i].tid)
             seen, self._sideways[s] = self._sideways[s], key
-            if key is None or key != seen or s in self._riichi_seats:
+            if key is None or key != seen or s in self._riichi_seats or (s, i) in self._not_riichi or self._open_hand(s):
                 continue
             a = next((a for a in reversed(self.actions) if a["type"] == "discard" and a["seat"] == s), None)
             if a is not None and a["tile"] == key[1] and _sig(self.state.ponds[s]) == _sig(pond):
@@ -1566,12 +1572,47 @@ class TableTracker:
                 new |= self.declare_riichi(s, now, "pond")
         return new
 
+    def _open_hand(self, s: int) -> bool:
+        """Rule: a hand with a chi / pon / open kan cannot riichi."""
+        return any(len(g) == 3 for g in self.state.melds[s]) or \
+            any(a["type"] == "call" and a["seat"] == s and a.get("kind") != "暗槓" for a in self.actions)
+
+    def observe_offer(self, buttons, snap: TableSnapshot) -> None:
+        """The game offers 吃 / 碰 / 槓 only on a tile that fits my hand. If the discard in the log does not, it was
+        misread (live 20261228 19:43: 6索 read as 9索 inside the glow around a new discard): its slot takes the kind
+        that fits, the one read there before if there are several."""
+        a = next((a for a in reversed(self.actions) if a["type"] != "riichi"), None)
+        want = {"吃", "碰", "槓"} & set(buttons)
+        if not want or a is None or a["type"] != "discard" or a["seat"] == 0 or self.state.my_turn:
+            return
+        s, mine = a["seat"], Counter(t.tid for t in self.state.hand)
+        for k in range(4):                               # the offer is about this discard, not one still to be logged
+            if len(snap.ponds[k]) != len((self._stable_sig.get(f"pond{k}") or ((),))[0]):
+                return
+        seq = self._stable_sig[f"pond{s}"][0]
+        if not seq or seq[-1] != a["tile"] or len(self._slots[s]) != len(seq):
+            return
+
+        def fits(t):
+            near = [t + d for d in (-2, -1, 1, 2)]
+            have = [n for n in near if t < 27 and 0 <= n < 27 and n // 9 == t // 9 and mine[n]]
+            chi = s == 3 and any({x, y} <= set(have) for x, y in ((t - 2, t - 1), (t - 1, t + 1), (t + 1, t + 2)))
+            return ("碰" not in want or mine[t] >= 2) and ("槓" not in want or mine[t] >= 3) and ("吃" not in want or chi)
+        if fits(a["tile"]):
+            return
+        seen = self._slots[s][-1]
+        ok = [t for t in range(34) if fits(t)]
+        read = [t for t in ok if t in seen]
+        best = max(read, key=seen.get) if read else ok[0] if len(ok) == 1 else None
+        if best is not None:
+            self._slots[s][-1] = {best: 1e6}             # settled: the next frame corrects the log (_settle_pond)
+
     def declare_riichi(self, s: int, now: float, source: str) -> bool:
         """Log a riichi once per seat and kyoku. source: "pond" (sideways discard) or "score"
         (the seat paid 1000 into the riichi sticks). Returns True if it was new."""
         if source == "score":
             self._paid.add(s)
-        if s in self._riichi_seats:
+        if s in self._riichi_seats or self._open_hand(s):
             return False
         self._riichi_seats.add(s)
         self.state.riichi[s] = True
