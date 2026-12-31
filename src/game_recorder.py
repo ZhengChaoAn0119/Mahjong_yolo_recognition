@@ -20,7 +20,7 @@ from .recorder import REC_DIR
 
 
 def wanted() -> bool:
-    return dev_setting("record") is True
+    return dev_setting("record")
 
 
 class GameRecorder:

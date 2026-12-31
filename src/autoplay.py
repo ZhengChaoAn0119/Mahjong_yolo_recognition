@@ -34,8 +34,13 @@ RANKED_MIN = 0.8
 # 友人場 in friend rooms >= 0.73, ranked rooms <= 0.56 (596 frames of 10 recordings)
 FRIEND_MIN = 0.65
 RANKED_REFUSED = "自動打牌：段位場不可使用，已關閉（只限友人房對電腦）"
-# {"room_guard": false} switches the room guard off. The developer's own file: ignored by git, never packaged
+# The developer's own file: ignored by git, never packaged. These hold without it, and for a name it leaves out or
+# gives anything but true / false:
+#   record      record every game to recordings/ (src/game_recorder.py)
+#   play_again  after a game press 確認 ... 再來一場
+#   room_guard  auto-play in friend rooms only
 DEV_FILE = ROOT / "dev_settings.json"
+DEV_DEFAULTS = {"record": False, "play_again": False, "room_guard": True}
 
 # When to click is decided by what the frame shows (see ready_to_act), never by how long it has been shown.
 # The times below are only limits after which a step counts as failed.
@@ -177,19 +182,21 @@ def _room_score(frame: np.ndarray, name: str) -> float:
     return float(cv2.matchTemplate(frame[y1:y2, x1:x2], templates()[name], cv2.TM_CCOEFF_NORMED).max())
 
 
-def dev_setting(name: str, path: Optional[Path] = None):
-    """A value of the developer's file, None when it is not there. The packaged app does not look for the file."""
+def dev_setting(name: str, path: Optional[Path] = None) -> bool:
+    """A switch of the developer's file, else its default. The packaged app does not look for the file."""
+    default = DEV_DEFAULTS[name]
     if getattr(sys, "frozen", False):
-        return None
+        return default
     try:
-        return json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get(name)
+        value = json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get(name)
     except (OSError, ValueError, AttributeError):
-        return None
+        return default
+    return value if isinstance(value, bool) else default
 
 
 def room_guard(path: Optional[Path] = None) -> bool:
     """Is auto-play limited to friend rooms? Yes, unless the developer's file says false in so many words."""
-    return dev_setting("room_guard", path) is not False
+    return dev_setting("room_guard", path)
 
 
 def ranked_room(frame: np.ndarray) -> bool:
@@ -412,7 +419,7 @@ class AutoPlayer(threading.Thread):
         self.enabled = False
         # room guard: on = friend rooms only; off = any table. No UI switch on purpose, see room_guard()
         self.guard = room_guard() if guard is None else guard
-        self.again = dev_setting("play_again") is True   # developer: after a game press 確認 ... 再來一場
+        self.again = dev_setting("play_again")   # developer: after a game press 確認 ... 再來一場
         self.next_game = False                           # 再來一場 was pressed, no table yet
         self._played = False                             # auto-play clicked in this game: only then its end is ours
         self._end_tries = 0
