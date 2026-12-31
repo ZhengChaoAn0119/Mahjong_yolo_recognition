@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from importlib.metadata import distributions
+from importlib.util import find_spec
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,10 @@ def licenses():
         for f in d.files or []:
             if ".dist-info" in str(f) and any(w in f.name.upper() for w in ("LICENSE", "LICENCE", "COPYING", "NOTICE")):
                 shutil.copy(d.locate_file(f), out / f"{d.metadata['Name']}-{f.name}")
+    ort = Path(find_spec("onnxruntime").origin).parent       # keeps its licenses in the package itself
+    for name in ("LICENSE", "ThirdPartyNotices.txt"):
+        shutil.copy(ort / name, out / f"onnxruntime-{name}")
+    shutil.copy(ROOT / "app/node_modules/@fontsource-variable/noto-sans-tc/LICENSE", out / "NotoSansTC-LICENSE")
 
 
 def main():
