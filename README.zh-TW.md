@@ -21,6 +21,8 @@
 
 ## 使用 App
 
+**[下載 Windows 安裝檔](https://github.com/ZhengChaoAn0119/Mahjong_yolo_recognition/releases/latest)**：不需要 Python 或顯示卡。安裝檔沒有數位簽章，Windows 可能會顯示警告。安裝的是[桌面版](#桌面版)；以下說明如何從原始碼執行。
+
 需要 Windows、Python 3.12，建議有 NVIDIA 顯示卡。模型權重已放在 repo 裡。
 
 ```powershell
@@ -68,7 +70,7 @@ npm run tauri dev
 | F9 | 切換面板與膠囊 |
 | F6 | 開關自動打牌 |
 
-想做出不需要 Python 的 Windows 安裝檔，請看[打包說明](docs/ARCHITECTURE.md#打包)。目前沒有提供現成的下載。
+想自己製作安裝檔，請看[打包說明](docs/ARCHITECTURE.md#打包)。
 
 ### 選擇建議模型
 

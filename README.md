@@ -21,6 +21,8 @@ The full window shows what the app has read from the table:
 
 ## Use the app
 
+**[Download the Windows installer](https://github.com/ZhengChaoAn0119/Mahjong_yolo_recognition/releases/latest)**: no Python or GPU needed. It is not code-signed, so Windows may show a warning. It installs the [desktop app](#desktop-app); the rest of this section runs the project from source.
+
 You need Windows, Python 3.12, and preferably an NVIDIA GPU. The model weights are in the repo.
 
 ```powershell
@@ -68,7 +70,7 @@ npm run tauri dev
 | F9 | Panel ↔ capsule |
 | F6 | Auto-play on / off |
 
-To build a Windows installer that needs no Python, see [Packaging](docs/ARCHITECTURE.md#打包). There is no ready-made download yet.
+To build the installer yourself, see [Packaging](docs/ARCHITECTURE.md#打包).
 
 ### Choose the advisor
 
