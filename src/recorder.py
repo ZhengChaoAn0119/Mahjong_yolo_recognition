@@ -12,7 +12,9 @@ from pathlib import Path
 
 import cv2
 
-REC_DIR = Path(__file__).resolve().parents[1] / "recordings"
+from .user_dir import recordings_dir
+
+REC_DIR = recordings_dir()
 
 
 class Recorder:

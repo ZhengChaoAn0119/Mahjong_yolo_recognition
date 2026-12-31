@@ -24,5 +24,8 @@ venv/
 # downloaded and built by scripts/setup_mortal.py
 /third_party/
 
-# developer's own switches (room guard), never published or packaged
+# made by scripts/build_app.py
+/build/
+
+# developer's own switches, never published or packaged
 dev_settings.json

@@ -114,6 +114,7 @@ class AdviceLog:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             path = LOG_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
         self.path = path
+        self.keep = False                              # a recording is running: it takes the records at its end
         self.records: List[dict] = []
         self._lock = threading.Lock()
         self._f = None
@@ -125,7 +126,8 @@ class AdviceLog:
                 return None
             self.records.append(r)
             if self.path is None:
-                del self.records[:-1]                  # only the last one, to tell a repeat
+                if not self.keep:
+                    del self.records[:-1]              # only the last one, to tell a repeat
                 return r
             try:
                 if self._f is None:

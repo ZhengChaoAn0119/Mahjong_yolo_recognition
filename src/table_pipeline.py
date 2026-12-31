@@ -390,6 +390,7 @@ class TablePipeline:
         from .recorder import REC_DIR, Recorder
         if self.recorder is None:
             self.recorder = Recorder(fps, out_dir or REC_DIR)
+            self.advice_log.keep = True
         return self.recorder.path
 
     def stop_recording(self) -> Optional[Path]:
@@ -401,7 +402,9 @@ class TablePipeline:
             events = [e for e in self.tracker.event_log if e.t >= rec.t0]
             actions = [a for a in self.tracker.history if a["t"] >= rec.t0]
             debug = [d for d in self.tracker.debug_dumps if d["t"] >= rec.t0]
-        return rec.stop(events, actions, self.advice_log.since(rec.t0), debug)
+        advice = self.advice_log.since(rec.t0)
+        self.advice_log.keep = False
+        return rec.stop(events, actions, advice, debug)
 
     def save_frame(self, frame: Optional[np.ndarray] = None) -> Optional[Path]:
         if frame is None:

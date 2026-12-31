@@ -7,7 +7,7 @@ play_again until the next table):
     clicks.jsonl               each click of auto-play (frame pixels, 1128x634), whether the game took it, status texts
     NNN_<reason>.png / .json   the picture and state whenever auto-play got stuck or a click had no effect
 
-The user interface has no switch for it and the packaged app never reads the file.
+The user interface has no switch for it; installed, recordings are kept in the user's Videos folder, majsoulY/.
 """
 from __future__ import annotations
 

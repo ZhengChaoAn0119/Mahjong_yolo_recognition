@@ -18,6 +18,7 @@ import numpy as np
 from .hand_tile import find_hand_tile
 from .table_parser import AKA_INK, FIVES, MODEL_TO_TILE, Tile, red_ink
 from .table_tracker import PHASE_TABLE, tile_label
+from .user_dir import settings_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = Path(__file__).resolve().parent / "autoplay_assets"
@@ -34,12 +35,12 @@ RANKED_MIN = 0.8
 # 友人場 in friend rooms >= 0.73, ranked rooms <= 0.56 (596 frames of 10 recordings)
 FRIEND_MIN = 0.65
 RANKED_REFUSED = "自動打牌：段位場不可使用，已關閉（只限友人房對電腦）"
-# The developer's own file: ignored by git, never packaged. These hold without it, and for a name it leaves out or
+# Optional file, ignored by git and not shipped; installed: %APPDATA%/<app id>/dev_settings.json. These hold without it, and for a name it leaves out or
 # gives anything but true / false:
 #   record      record every game to recordings/ (src/game_recorder.py)
 #   play_again  after a game press 確認 ... 再來一場
-#   room_guard  auto-play in friend rooms only
-DEV_FILE = ROOT / "dev_settings.json"
+#   room_guard  auto-play in friend rooms only; always on in the packaged app, whatever the file says
+DEV_FILE = settings_dir() / "dev_settings.json"
 DEV_DEFAULTS = {"record": False, "play_again": False, "room_guard": True}
 
 # When to click is decided by what the frame shows (see ready_to_act), never by how long it has been shown.
@@ -183,9 +184,9 @@ def _room_score(frame: np.ndarray, name: str) -> float:
 
 
 def dev_setting(name: str, path: Optional[Path] = None) -> bool:
-    """A switch of the developer's file, else its default. The packaged app does not look for the file."""
+    """A switch of the settings file, else its default."""
     default = DEV_DEFAULTS[name]
-    if getattr(sys, "frozen", False):
+    if name == "room_guard" and getattr(sys, "frozen", False):
         return default
     try:
         value = json.loads((path or DEV_FILE).read_text(encoding="utf-8-sig")).get(name)
