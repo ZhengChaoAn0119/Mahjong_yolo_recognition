@@ -233,4 +233,8 @@ This project was developed with the help of [Claude Code](https://claude.com/cla
 
 [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) · [Mortal](https://github.com/Equim-chan/Mortal) and [Mortal-S42](https://huggingface.co/haor/Mortal-S42) (downloaded by the setup script, not part of this repo) · [tenhou-to-mjai](https://github.com/NikkeTryHard/tenhou-to-mjai)
 
+## License
+
+Copyright (C) 2026 ZhengChaoAn0119. The code, documentation and trained weights of this repository are licensed under [AGPL-3.0](LICENSE): you may use, change and share them, and whoever distributes a version or runs one as a network service must offer its source under the same license. Mortal and the other components keep their own licenses. The license does not cover the game images in the dataset and the screenshots.
+
 This is an unofficial fan project, not affiliated with Mahjong Soul or its publishers. Game images belong to their respective owners.

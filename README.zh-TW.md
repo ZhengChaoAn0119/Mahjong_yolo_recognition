@@ -233,4 +233,8 @@ docs/           技術架構
 
 [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) · [Mortal](https://github.com/Equim-chan/Mortal) 與 [Mortal-S42](https://huggingface.co/haor/Mortal-S42)（由安裝程式下載，不包含在本 repo）· [tenhou-to-mjai](https://github.com/NikkeTryHard/tenhou-to-mjai)
 
+## 授權
+
+Copyright (C) 2026 ZhengChaoAn0119。本 repo 的程式碼、文件和訓練好的權重採用 [AGPL-3.0](LICENSE) 授權：可以自由使用、修改和分享，但散布或架成網路服務時，必須以相同授權提供原始碼。Mortal 和其他元件沿用各自的授權。資料集和截圖中的遊戲畫面不在授權範圍內。
+
 本專案為非官方的愛好者作品，與雀魂及其發行商無關。遊戲畫面的權利屬於原權利人。
