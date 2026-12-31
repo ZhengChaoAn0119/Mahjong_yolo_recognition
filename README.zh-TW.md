@@ -51,6 +51,25 @@ App 會依視窗標題找到遊戲，局數、風位和分數也都從畫面讀�
 | F10 | 儲存目前畫面，供標註使用 |
 | F6 | 開關自動打牌（需加 `--autoplay`） |
 
+### 桌面版
+
+`app/` 是較新、較精簡的介面，使用 Tauri 和 TypeScript。它只顯示該打的牌，可以縮成浮在遊戲上的膠囊，並以 ONNX Runtime 執行，不需要 PyTorch 或顯示卡。另外需要 Node.js、Rust 和 MSVC 建置工具：
+
+```powershell
+python scripts/setup_mortal.py      # 選用：沒有安裝時改用 DiscardNet
+python scripts/export_onnx.py
+cd app
+npm install
+npm run tauri dev
+```
+
+| 按鍵 | 功能 |
+|---|---|
+| F9 | 切換面板與膠囊 |
+| F6 | 開關自動打牌 |
+
+想做出不需要 Python 的 Windows 安裝檔，請看[打包說明](docs/ARCHITECTURE.md#打包)。目前沒有提供現成的下載。
+
 ### 選擇建議模型
 
 | `--advisor` | 建議內容 | 安裝 |
@@ -71,7 +90,7 @@ python training/full_table/export.py
 
 ### 自動打牌測試
 
-加上 `--autoplay` 後，可以讓 Mortal 代為點擊，用來測試整條流程。這個功能預設關閉，只供友人房對電腦使用，偵測到段位場就會停止。
+加上 `--autoplay`（或在桌面版選「自動打牌」）後，可以讓 Mortal 代為點擊，用來測試整條流程。這個功能預設關閉，只供友人房對電腦使用：預設只有畫面顯示是友人房才會點擊，遇到段位場會自動關閉。安裝版的這項檢查固定開啟。
 
 > **使用前請注意：** 即時輔助和自動操作可能違反遊戲服務條款，帳號有被停權的風險。本專案用於研究和檢討自己的對局，請勿用在段位場。
 
@@ -89,7 +108,9 @@ flowchart LR
     G --> H[介面／遊戲內標註]
 ```
 
-系統不會完全相信單一畫面，因為出牌動畫、牌面閃光和伸過桌面的手都會造成誤判。變化要連續幾幀都穩定，而且符合麻將規則（不會有第五張相同的牌，也不會有不合法的鳴牌），追蹤器才會接受。輸出是 mjai 格式的牌譜，也就是 Mortal 的輸入格式。
+系統不會完全相信單一畫面，因為出牌動畫、牌面閃光和伸過桌面的手都會造成誤判。變化要符合麻將規則（不會有第五張相同的牌，也不會有不合法的鳴牌），而且桌上的牌數要和畫面顯示的餘牌數對得上，追蹤器才會接受。輸出是 mjai 格式的牌譜，也就是 Mortal 的輸入格式。
+
+程式架構、核心與介面的通訊格式，以及想改某個功能該從哪裡開始，請看 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 這個專案從單張牌分類開始，接著做到手牌辨識、全桌偵測，最後成為這個 App。
 
@@ -184,12 +205,16 @@ python training/discard_net/train.py --epochs 40
 ## 專案結構
 
 ```text
-table_app.py    App 主程式（介面）
+table_app.py    完整視窗版 App（Tkinter）
+core_service.py 沒有視窗的核心，供桌面版使用
+app/            桌面版：TypeScript 介面、Rust（Tauri）外殼
 src/            截圖、偵測、解析、追蹤、建議
 models/         訓練好的權重
 dataset/        全桌畫面與單張牌面
 training/       標註、訓練、評估、匯出
-scripts/        安裝 Mortal
+scripts/        安裝 Mortal、匯出 ONNX、製作安裝檔
+packaging/      PyInstaller 設定
+docs/           技術架構
 ```
 
 ## 已知限制

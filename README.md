@@ -51,6 +51,25 @@ The app finds the game window by its title and reads the round, winds and scores
 | F10 | Save the current frame for labeling |
 | F6 | Auto-play on / off (only with `--autoplay`) |
 
+### Desktop app
+
+`app/` holds a newer, smaller interface built with Tauri and TypeScript. It shows only the move to make, can shrink to a capsule that floats over the game, and runs on ONNX Runtime, without PyTorch or a GPU. It also needs Node.js, Rust and the MSVC build tools:
+
+```powershell
+python scripts/setup_mortal.py      # optional: without it, advice comes from DiscardNet
+python scripts/export_onnx.py
+cd app
+npm install
+npm run tauri dev
+```
+
+| Key | Action |
+|---|---|
+| F9 | Panel ↔ capsule |
+| F6 | Auto-play on / off |
+
+To build a Windows installer that needs no Python, see [Packaging](docs/ARCHITECTURE.md#打包). There is no ready-made download yet.
+
 ### Choose the advisor
 
 | `--advisor` | Advises on | Setup |
@@ -71,7 +90,7 @@ python training/full_table/export.py
 
 ### Auto-play test mode
 
-`--autoplay` lets Mortal click for you, as an end-to-end test of the whole pipeline. It is off by default, meant for friend rooms against the CPU, and stops when it detects a ranked room.
+`--autoplay` (or the 自動打牌 mode of the desktop app) lets Mortal click for you, as an end-to-end test of the whole pipeline. It is off by default and meant for friend rooms against the CPU: by default it clicks only when the screen shows a friend room, and switches itself off in a ranked one. In the installed app this check is always on.
 
 > **Before you use it:** real-time assistance and automation may break the game's terms of service and can get an account banned. This project is for research and for studying your own games. Do not use it in ranked matches.
 
@@ -89,7 +108,9 @@ flowchart LR
     G --> H[UI / overlay]
 ```
 
-A single frame is never fully trusted: discard animations, glowing tiles and hands moving over the table all cause errors. The tracker accepts a change only after it is stable for several frames and legal under mahjong rules (no fifth copy of a tile, no impossible call). Its output is an event log in mjai format, which is what Mortal takes as input.
+A single frame is never fully trusted: discard animations, glowing tiles and hands moving over the table all cause errors. The tracker accepts a change only when it is legal under mahjong rules (no fifth copy of a tile, no impossible call) and the tiles on the table add up with the wall count shown on screen. Its output is an event log in mjai format, which is what Mortal takes as input.
+
+The code structure, the core/UI protocol and where to change what are described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (Traditional Chinese).
 
 The project started as a single-tile classifier, grew into a hand reader and then a full-table detector, and ended as this app.
 
@@ -184,12 +205,16 @@ Two notes for GTX 16xx cards: leave AMP off, because it was slower for training 
 ## Project layout
 
 ```text
-table_app.py    the app (UI)
+table_app.py    the full-window app (Tkinter)
+core_service.py the core without a window, used by the desktop app
+app/            desktop app: TypeScript UI, Rust (Tauri) shell
 src/            capture, detection, parsing, tracking, advisors
 models/         trained weights
 dataset/        full-table frames and single-tile crops
 training/       label, train, evaluate and export
-scripts/        Mortal setup
+scripts/        Mortal setup, ONNX export, installer build
+packaging/      PyInstaller settings
+docs/           architecture
 ```
 
 ## Known limitations
